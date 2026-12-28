@@ -1,0 +1,11 @@
+*.exe
+*.pdb
+*.db
+*.db-*
+*.log
+*.user
+.vs/
+bin/
+obj/
+/reference/
+/HANDOFF.md
