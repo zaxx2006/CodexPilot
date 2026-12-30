@@ -7,9 +7,9 @@ namespace CodexPilot {
 // turn. Never infer a quota stop from a percentage, free text or HTTP 429.
 internal static class Continuation {
     public const string DefaultText="继续执行上次因额度耗尽而中断的任务。请先检查已有进度和生成的文件，从中断位置继续，避免重复工作，直至完成原始任务。";
-    public static Map Latest(Server server,string id,bool stopping=false) {
+    public static Map Latest(Server server,string id,bool stopping=false,int timeoutMs=35000) {
         return server.Call("thread/turns/list",new{threadId=id,limit=1,sortDirection="desc",itemsView="summary"},
-            stopping?5000:35000,stopping).Rows("data").FirstOrDefault();
+            stopping?5000:timeoutMs,stopping).Rows("data").FirstOrDefault();
     }
     public static bool Limited(Map turn) {
         return turn.Str("id")!="" && turn.Str("status")=="failed" &&
@@ -17,6 +17,11 @@ internal static class Continuation {
     }
     public static bool SameFailure(Job job,Map turn) {
         return job.WatchTurn!="" && turn.Str("id")==job.WatchTurn && Limited(turn);
+    }
+    public static bool MayBeRunning(Map turn) {
+        // Another app-server's live turn can look interrupted in a disk snapshot.
+        return turn.Str("status")=="inProgress" ||
+            (turn.Str("status")=="interrupted" && turn.ContainsKey("completedAt") && turn.Get("completedAt")==null);
     }
     public static bool Stop(Job job,string message) {
         job.Status=message;job.Enabled=false;return false;
@@ -26,8 +31,8 @@ internal static class Continuation {
         if(id=="") {job.Status="暂无可核对的轮次";return false;}
         if(job.WatchTurn!="" && job.WatchTurn!=id) return Stop(job,"对话已更新，未续跑");
         job.WatchTurn=id;
+        if(MayBeRunning(turn)) {job.Status="监测中";return false;}
         switch(turn.Str("status")) {
-            case "inProgress":job.Status="监测中";return false;
             case "completed":return Stop(job,"已正常完成");
             case "interrupted":return Stop(job,"已中断，未续跑");
         }

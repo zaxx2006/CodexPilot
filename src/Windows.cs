@@ -88,7 +88,7 @@ internal partial class MainView {
             double x=xPos(part.Start),end=xPos(part.End);
             if(end-x<3) continue;
             bool future=part.Kind=="预计",live=part.Kind=="当前";
-            var color=Brush(live?"#2566CF":future?"#90A7C1":"#218476");
+            var color=Brush(live?"#EA580C":future?"#94A3B8":"#0D9488");
             var segment=new Line{X1=x+1,X2=end-1,Y1=mid,Y2=mid,StrokeThickness=future?3:5,Stroke=color,
                 ToolTip=part.Kind+"  "+Json.Local(part.Start).ToString("MM/dd HH:mm")+" – "+Json.Local(part.End).ToString("MM/dd HH:mm")};
             if(future) segment.StrokeDashArray=new DoubleCollection{2.6,1.9};
@@ -98,7 +98,7 @@ internal partial class MainView {
         }
         if(!spans.Any(x=>x.Start>=from && xPos(x.Start)<73)) Caption(c,"00:00",22,mid+7,true);
         if(!spans.Any(x=>x.Start<to && xPos(x.Start)>w-30 && xPos(x.End)-xPos(x.Start)>54)) Caption(c,"24:00",w+22,mid+7,true);
-        var dot=new Ellipse{Fill=Brush("#174DB2"),Stroke=Brush("#FFFFFF"),StrokeThickness=2,Width=12,Height=12,
+        var dot=new Ellipse{Fill=Brush("#C2410C"),Stroke=Brush("#FFFFFF"),StrokeThickness=2,Width=12,Height=12,
             ToolTip="现在  "+DateTime.Now.ToString("HH:mm")};
         Canvas.SetLeft(dot,xPos(now)-6);Canvas.SetTop(dot,mid-6);c.Children.Add(dot);
     }

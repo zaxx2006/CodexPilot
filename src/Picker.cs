@@ -10,14 +10,14 @@ using System.Windows.Media.Animation;
 namespace CodexPilot {
 internal sealed class Picker {
     public readonly DockPanel View=new DockPanel{Margin=new Thickness(0,10,22,2)};
-    readonly TextBox search=new TextBox{Padding=new Thickness(7,5,7,5),MinHeight=31,BorderBrush=MainView.Brush("#B6C3D0")};
+    readonly TextBox search=new TextBox{Padding=new Thickness(9,6,9,6),MinHeight=32};
     readonly ListBox list=new ListBox{BorderThickness=new Thickness(0),HorizontalContentAlignment=HorizontalAlignment.Stretch,
-        Background=Brushes.White,Margin=new Thickness(0,6,0,0)};
-    readonly TextBlock status=new TextBlock{FontSize=12,VerticalAlignment=VerticalAlignment.Center,Foreground=MainView.Brush("#607184")};
+        Background=Brushes.Transparent,Margin=new Thickness(0,6,0,0)};
+    readonly TextBlock status=new TextBlock{FontSize=12,VerticalAlignment=VerticalAlignment.Center,Foreground=MainView.Brush("#6B7280")};
     readonly RotateTransform spin=new RotateTransform();
     readonly System.Windows.Shapes.Path spinner=new System.Windows.Shapes.Path{Width=14,Height=14,Margin=new Thickness(1,0,6,0),
         VerticalAlignment=VerticalAlignment.Center,Visibility=Visibility.Collapsed,StrokeThickness=1.7,
-        Stroke=MainView.Brush("#2168CF"),StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
+        Stroke=MainView.Brush("#EA580C"),StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
         RenderTransformOrigin=new Point(.5,.5),Data=Geometry.Parse("M7,1 A6,6 0 1 1 1,7")};
     bool fetchingDetail;
     void Animate() {
@@ -30,15 +30,15 @@ internal sealed class Picker {
     readonly TextBlock detail=new TextBlock{FontSize=13,Foreground=MainView.Brush("#40566D"),TextWrapping=TextWrapping.Wrap,LineHeight=20};
     readonly TextBlock heading=new TextBlock{FontSize=13,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,8,0,5),TextTrimming=TextTrimming.CharacterEllipsis};
     readonly Button more,refresh;
-    readonly ComboBox sort=new ComboBox{ItemsSource=new[]{"跟随 Codex","最近更新","最近创建"},SelectedIndex=0,FontSize=13,
-        MinWidth=117,Padding=new Thickness(5,2,5,2),Margin=new Thickness(0,0,8,0)};
+    readonly ComboBox sort=new ComboBox{ItemsSource=new[]{"跟随 Codex","最近更新","最近创建"},SelectedIndex=0,FontSize=12.5,
+        MinWidth=112,MinHeight=28,Padding=new Thickness(8,3,8,3),Margin=new Thickness(0,0,6,0)};
     readonly HashSet<string> collapsed=new HashSet<string>();
     readonly Style link;
     long loadedAt;
     readonly List<Conversation> entries=new List<Conversation>();
     readonly ReadConnection connection;
     string pendingId;
-    bool active,busy,filtering,closed,failed,projectsCollapsed;
+    bool active,busy,filtering,closed,failed,projectsCollapsed,recentCollapsed;
     int serial;
     public Conversation Selected {get;private set;}
     public string Target {
@@ -136,9 +136,9 @@ internal sealed class Picker {
         list.Items.Add(new ListBoxItem{Content=label,Focusable=false,IsHitTestVisible=false,
             Padding=new Thickness(5,6,0,3),BorderThickness=new Thickness(0,1,0,0),BorderBrush=MainView.Brush("#E9EDF2")});
     }
-    void ProjectSection(bool searching) {
-        bool folded=projectsCollapsed && !searching;
-        var label=Label("项目",13,"#52677E");
+    void FoldSection(string title,string group,bool collapsed,bool searching,Action toggle) {
+        bool folded=collapsed && !searching;
+        var label=Label(title,13,"#52677E");
         label.FontWeight=FontWeights.SemiBold;
         var arrow=new System.Windows.Shapes.Path {
             Data=Geometry.Parse(folded?"M2,1 L6,5 2,9":"M0,3 L4,7 8,3"),Stroke=MainView.Brush("#52677E"),
@@ -146,11 +146,11 @@ internal sealed class Picker {
         };
         var content=new StackPanel{Orientation=Orientation.Horizontal};
         content.Children.Add(arrow);content.Children.Add(label);
-        string action=folded?"展开所有项目":"收起所有项目";
+        string action=(folded?"展开":"收起")+group;
         var button=new Button{Content=content,Style=link,Padding=new Thickness(3,4,7,4),
             HorizontalAlignment=HorizontalAlignment.Left,IsEnabled=!searching,ToolTip=action};
         System.Windows.Automation.AutomationProperties.SetName(button,action);
-        button.Click+=(s,e)=>{projectsCollapsed=!projectsCollapsed;Filter();};
+        button.Click+=(s,e)=>{if(!searching) {toggle();Filter();}};
         list.Items.Add(new ListBoxItem{Content=button,Focusable=false,Padding=new Thickness(0,3,0,0),
             BorderThickness=new Thickness(0,1,0,0),BorderBrush=MainView.Brush("#E9EDF2")});
     }
@@ -171,19 +171,26 @@ internal sealed class Picker {
         var previous=Selected;
         string keep=Selected==null?pendingId:Selected.Id;
         string key=search.Text.Trim();
+        bool searching=key!="";
         filtering=true;list.Items.Clear();
         int mode=sort.SelectedIndex;
         var matches=Sidebar.Sorted(entries.Where(x=>x.Matches(key)),mode).ToList();
         bool projects=false;
         foreach(var group in matches.GroupBy(x=>mode==0?x.Group:"")) {
-            bool folded=mode==0 && key=="" && collapsed.Contains(group.Key);
+            bool folded=mode==0 && !searching && collapsed.Contains(group.Key);
             if(mode==0) {
-                if(group.Key=="@other") Section("最近");
+                if(group.Key=="@other") {
+                    FoldSection("最近","最近对话",recentCollapsed,searching,()=>recentCollapsed=!recentCollapsed);
+                    if(recentCollapsed && !searching) continue;
+                }
                 else if(group.Key=="@pins") Section("置顶");
                 else {
-                    if(!projects) {ProjectSection(key!="");projects=true;}
-                    if(projectsCollapsed && key=="") continue;
-                    GroupHeader(group.First(),group.Count(),folded,key!="");
+                    if(!projects) {
+                        FoldSection("项目","所有项目",projectsCollapsed,searching,()=>projectsCollapsed=!projectsCollapsed);
+                        projects=true;
+                    }
+                    if(projectsCollapsed && !searching) continue;
+                    GroupHeader(group.First(),group.Count(),folded,searching);
                 }
             }
             if(folded) continue;
@@ -195,8 +202,8 @@ internal sealed class Picker {
         }
         filtering=false;
         if(list.SelectedItem!=null) list.ScrollIntoView(list.SelectedItem);
-        bool hidden=previous!=null && mode==0 && key=="" && previous.Group!="@other" && previous.Group!="@pins" &&
-            (projectsCollapsed || collapsed.Contains(previous.Group)) && matches.Contains(previous);
+        bool hidden=previous!=null && mode==0 && !searching && previous.Group!="@pins" &&
+            (previous.Group=="@other"?recentCollapsed:projectsCollapsed || collapsed.Contains(previous.Group)) && matches.Contains(previous);
         SelectRow(hidden?previous:null);
         Guid id;
         if(busy) return;

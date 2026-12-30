@@ -15,7 +15,8 @@ internal class RpcError:Exception {
     public RpcError(string message):base(message){}
     public bool Busy { get {
         var s=Message.ToLowerInvariant();
-        return s.Contains("writer lock") || s.Contains("active writer") || s.Contains("already active") || s.Contains("already running");
+        return s.Contains("writer lock") || s.Contains("active writer") || s.Contains("already active") ||
+            s.Contains("already running") || s.Contains("仍在运行");
     }}
 }
 internal class Server:IDisposable {
@@ -56,8 +57,9 @@ internal class Server:IDisposable {
     readonly Queue<Map> events=new Queue<Map>();
     readonly StreamWriter input;
     readonly CancellationToken cancellation;
+    public readonly string Home;
     int seq,closed;
-    public Server(CancellationToken cancellation=default(CancellationToken)) {
+    public Server(CancellationToken cancellation=default(CancellationToken),string codexHome=null,bool resumePath=false) {
         this.cancellation=cancellation;
         cancellation.ThrowIfCancellationRequested();
         var psi=new ProcessStartInfo(Find(),"app-server --stdio") {
@@ -65,6 +67,7 @@ internal class Server:IDisposable {
             StandardOutputEncoding=new UTF8Encoding(false),RedirectStandardError=true,
             WorkingDirectory=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         };
+        if(codexHome!=null) psi.EnvironmentVariables["CODEX_HOME"]=codexHome;
         proc=Process.Start(psi);
         try {
             proc.BeginErrorReadLine();
@@ -74,7 +77,12 @@ internal class Server:IDisposable {
             // Keep those bytes off the first JSON line.
             if(pipe.Encoding.GetPreamble().Length!=0) input.WriteLine();
             new Thread(Read){IsBackground=true,Name="Codex stdio"}.Start();
-            try {Call("initialize",new{clientInfo=new{name="codexpilot",version=Assembly.GetExecutingAssembly().GetName().Version.ToString(3)}});}
+            try {
+                var init=new Map{{"clientInfo",new{name="codexpilot",version=Assembly.GetExecutingAssembly().GetName().Version.ToString(3)}}};
+                if(resumePath) init["capabilities"]=new{experimentalApi=true};
+                var info=Call("initialize",init);
+                Home=codexHome??info.Str("codexHome");
+            }
             catch(IOException e) {throw new IOException("App Server 在 initialize 阶段关闭",e);}
             Send(new{method="initialized"});
         } catch {Dispose(); throw;}
@@ -89,7 +97,8 @@ internal class Server:IDisposable {
                 catch(ArgumentException) {continue;}
                 catch(InvalidOperationException) {continue;}
                 var key=m.Str("method");
-                if(m!=null && (m.ContainsKey("id") || key=="thread/status/changed" || key=="turn/started" || key=="turn/completed"))
+                if(m!=null && (m.ContainsKey("id") || key=="thread/status/changed" || key=="turn/started" || key=="turn/completed" ||
+                    key=="account/login/completed"))
                     inbox.Add(m);
             }
         } catch(Exception) {} finally {inbox.CompleteAdding();}
@@ -121,7 +130,7 @@ internal class Server:IDisposable {
         }
         throw new TimeoutException(method+" 响应超时");
     }
-    public Quota Limits() { return Quota.Read(Call("account/rateLimits/read")); }
+    public Quota Limits(int timeoutMs=35000) { return Quota.Read(Call("account/rateLimits/read",timeoutMs:timeoutMs)); }
     public const string Astra="gpt-6.3-astra";
     public Map Goal(string id) { return Call("thread/goal/get",new {threadId=id}).Obj("goal"); }
     public Map Status(string id) { return Call("thread/read",new {threadId=id}).Obj("thread").Obj("status"); }
@@ -135,14 +144,37 @@ internal class Server:IDisposable {
 // The list, excerpt reader and quota timer share a single serialized read connection.
 internal sealed class ReadConnection {
     public readonly Library Cache;
-    public ReadConnection(string cacheDir=null) {Cache=new Library(cacheDir);}
+    readonly string authFile;
+    public ReadConnection(string cacheDir=null) {
+        Cache=new Library(cacheDir);
+        string profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string home=Environment.GetEnvironmentVariable("CODEX_HOME");
+        authFile=Path.Combine(profile,String.IsNullOrEmpty(home)?".codex":home,"auth.json");
+    }
     readonly object gate=new object();
     Server server;
+    Tuple<DateTime,DateTime,long> serverLoginStamp;
     volatile bool closed;
-    public T Query<T>(Func<Server,T> action) {
+    // Check file metadata only. Codex owns credential storage and loads the
+    // current login when a new App Server starts.
+    public Tuple<DateTime,DateTime,long> LoginStamp() {
+        var file=new FileInfo(authFile);
+        if(!file.Exists) return null;
+        try {return Tuple.Create(file.LastWriteTimeUtc,file.CreationTimeUtc,file.Length);}
+        catch(IOException) {return null;}
+        catch(UnauthorizedAccessException) {return null;}
+    }
+    public T Query<T>(Func<Server,T> action,bool reconnect=false) {
         lock(gate) {
             if(closed) throw new ObjectDisposedException("Codex");
-            if(server==null) server=new Server();
+            var login=LoginStamp();
+            if(server!=null && (reconnect || !Equals(serverLoginStamp,login))) {
+                server.Dispose();server=null;
+            }
+            if(server==null) {
+                server=new Server();
+                serverLoginStamp=login;
+            }
             try {return action(server);}
             catch(RpcError) {throw;}
             catch {server.Dispose();server=null;throw;}
@@ -158,31 +190,111 @@ internal sealed class ReadConnection {
 internal class Outcome {
     public string Message;
     public string FailedTurn="";
-    public bool Wait,Success,RetryConnection,ReviewRequired;
+    public long NextQuotaCheck;
+    public bool Wait,Success,RetryConnection,ReviewRequired,BothUnavailable;
     public Outcome(string msg,bool wait=false,bool success=false) {Message=msg; Wait=wait; Success=success;}
 }
-internal static class Worker {
+internal static class Attachments {
+    const long MaxInlineFileBytes=64*1024;
+    const long MaxInlineTotalBytes=256*1024;
+    static readonly HashSet<string> ImageExts=new HashSet<string>(StringComparer.OrdinalIgnoreCase){
+        ".png",".jpg",".jpeg",".webp",".gif",".bmp"};
+    static readonly HashSet<string> AudioExts=new HashSet<string>(StringComparer.OrdinalIgnoreCase){
+        ".mp3",".wav",".m4a",".ogg",".flac",".aac",".opus"};
+    static readonly HashSet<string> TextExts=new HashSet<string>(StringComparer.OrdinalIgnoreCase){
+        ".txt",".md",".markdown",".json",".yaml",".yml",".xml",".csv",".tsv",".log",".ini",".toml",".conf",".cfg",
+        ".cs",".py",".js",".ts",".tsx",".jsx",".java",".go",".rs",".c",".cpp",".h",".hpp",".html",".htm",".css",".scss",
+        ".sql",".sh",".ps1",".bat",".cmd",".xaml",".csproj",".sln",".gitignore",".vue",".svelte",".rb",".php",".kt",".swift",".r"};
+    public static bool IsImage(string path) {return ImageExts.Contains(Path.GetExtension(path??""));}
+    public static bool IsAudio(string path) {return AudioExts.Contains(Path.GetExtension(path??""));}
+    public static string KindLabel(string path) {
+        if(IsImage(path)) return "图片";
+        if(IsAudio(path)) return "音频";
+        return TextExts.Contains(Path.GetExtension(path??""))?"文本":"文件";
+    }
+    public static string Missing(List<string> files) {
+        if(files==null) return "";
+        foreach(string raw in files) {
+            if(String.IsNullOrWhiteSpace(raw)) continue;
+            if(!File.Exists(raw)) return raw;
+        }
+        return "";
+    }
+    public static string FormatSize(long bytes) {
+        if(bytes<1024) return bytes+" B";
+        if(bytes<1024*1024) return (bytes/1024.0).ToString("0.#")+" KB";
+        return (bytes/(1024.0*1024.0)).ToString("0.#")+" MB";
+    }
+    public static object[] BuildInput(string prompt,List<string> files) {
+        var list=(files??new List<string>()).Where(f=>!String.IsNullOrWhiteSpace(f)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if(list.Count==0) return new object[]{new{type="text",text=prompt??""}};
+        var media=new List<object>();
+        var notes=new StringBuilder();
+        var inlined=new StringBuilder();
+        long inlineTotal=0;
+        foreach(string file in list) {
+            if(!File.Exists(file)) throw new IOException("附件文件不存在："+Path.GetFileName(file));
+            string full=Path.GetFullPath(file);
+            if(IsImage(full)) {media.Add(new{type="localImage",path=full});continue;}
+            if(IsAudio(full)) {media.Add(new{type="localAudio",path=full});continue;}
+            string name=Path.GetFileName(full);
+            var info=new FileInfo(full);
+            notes.AppendLine("- "+name+" ("+full+")");
+            if(TextExts.Contains(Path.GetExtension(full)) && info.Length<=MaxInlineFileBytes && inlineTotal+info.Length<=MaxInlineTotalBytes) {
+                try {
+                    byte[] raw=File.ReadAllBytes(full);
+                    if(Array.IndexOf(raw,(byte)0)<0) {
+                        string content=Encoding.UTF8.GetString(raw);
+                        inlineTotal+=raw.Length;
+                        inlined.AppendLine().AppendLine("<attached_file name=\""+name+"\" path=\""+full+"\">")
+                               .AppendLine(content).AppendLine("</attached_file>");
+                    }
+                } catch {}
+            }
+        }
+        var text=new StringBuilder(prompt??"");
+        if(notes.Length>0) {
+            text.AppendLine().AppendLine().AppendLine("[附加文件]").Append(notes.ToString().TrimEnd());
+            if(inlined.Length>0) text.AppendLine().Append(inlined.ToString().TrimEnd());
+        }
+        var items=new List<object>{new{type="text",text=text.ToString()}};
+        items.AddRange(media);
+        return items.ToArray();
+    }
+}
+internal static partial class Worker {
     const int StopTimeout=5000;
     const string StopUnconfirmed="已关闭后台连接，停止待核对";
+    internal static string NewChatRoot {
+        get {return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexPilot","Chats");}
+    }
     static Outcome Review(string message) {return new Outcome(message){ReviewRequired=true};}
     static bool Idle(Map status) {return status.Str("type")=="idle" || status.Str("type")=="notLoaded";}
     public static Outcome Run(Job job,Func<Quota,bool> claim,Action<string> accepted,
         CancellationToken cancellation=default(CancellationToken),bool checkOnly=false,Action<string,string,string> observed=null,
-        string stoppedThread=null,string uncertainTurn=null) {
+        string stoppedThread=null,string uncertainTurn=null,Func<string,int,bool> trackRelay=null,bool relayUnlocked=false) {
         bool requested=false;
         try {
+            if(job.Kind=="relay") return relayUnlocked?RunRelay(job,claim,accepted,cancellation,observed,trackRelay,ref requested):
+                new Outcome(RelayUnlock.Required,true);
+            if(job.Kind=="newchat" && !String.IsNullOrWhiteSpace(job.Cwd) && !Directory.Exists(job.Cwd))
+                return new Outcome("工作目录不存在，请重新选择项目");
+            if(job.Kind=="newchat" || job.Kind=="prompt") {
+                string missing=Attachments.Missing(job.Files);
+                if(missing!="") return new Outcome("附件文件不存在："+Path.GetFileName(missing));
+            }
             using(var server=new Server(cancellation)) {
                 var id=job.Thread;
                 if(job.Model!="" || job.Effort!="") {
                     string model=job.Model;
-                    if(model=="" && !job.Hello) model=server.Call("thread/read",new{threadId=id}).Obj("thread").Str("model");
+                    if(model=="" && !job.StartsNew) model=server.Call("thread/read",new{threadId=id}).Obj("thread").Str("model");
                     if(model=="" || !ModelInfo.Supports(ModelInfo.List(server),model,job.Effort))
                         return new Outcome("未确认模型或强度可用，未发送");
                 }
-                if(!job.Hello) {
+                if(!job.StartsNew) {
                     if(!Idle(server.Status(id))) return new Outcome("对话忙碌",true);
                     var recent=Continuation.Latest(server,id);
-                    if(recent.Str("status")=="inProgress") return new Outcome("对话忙碌",true);
+                    if(Continuation.MayBeRunning(recent)) return new Outcome("对话被占用，等待释放",true);
                     if(job.Kind=="resume" && !Continuation.SameFailure(job,recent)) return new Outcome("对话已更新，未续跑");
                     if(job.Kind=="goal" || job.Kind=="resume") {
                         var savedGoal=server.Goal(id);
@@ -214,7 +326,7 @@ internal static class Worker {
                     var previous=Continuation.Latest(server,stoppedThread);
                     string status=previous.Str("status");
                     bool ended=status=="completed" || status=="interrupted" || status=="failed";
-                    if(status=="inProgress" || server.Goal(stoppedThread).Str("status")=="active")
+                    if(Continuation.MayBeRunning(previous) || server.Goal(stoppedThread).Str("status")=="active")
                         return new Outcome("原对话仍在执行，等待停止",true);
                     if((previous.Str("id")!="" && !ended) ||
                         (uncertainTurn!=null && (uncertainTurn=="" || previous.Str("id")!=uncertainTurn || !ended)))
@@ -224,10 +336,15 @@ internal static class Worker {
                 if(stoppedThread!=null && (!q.Allowed || q.Five!=100))
                     return new Outcome("等待 5 小时额度满额",true);
                 if(!q.Allowed && !checkOnly) return new Outcome("等待额度",true);
-                if(job.Kind=="resume") {
-                    var native=server.Goal(id).Str("status");
-                    if(native!="" && native!="complete") return new Outcome("已有 Goal，请核对");
-                    if(!Continuation.SameFailure(job,Continuation.Latest(server,id)) || !Idle(server.Status(id)))
+                if(!job.StartsNew) {
+                    if(job.Kind=="resume") {
+                        var native=server.Goal(id).Str("status");
+                        if(native!="" && native!="complete") return new Outcome("已有 Goal，请核对");
+                    }
+                    var latest=Continuation.Latest(server,id);
+                    if(Continuation.MayBeRunning(latest) || !Idle(server.Status(id)))
+                        return new Outcome("对话被占用，等待释放",true);
+                    if(job.Kind=="resume" && !Continuation.SameFailure(job,latest))
                         return new Outcome("对话状态已变化");
                 }
                 if(checkOnly) return new Outcome("接管检查通过",false,true);
@@ -245,8 +362,22 @@ internal static class Worker {
                         if(job.Model!="") start["model"]=job.Model;
                         id=server.Call("thread/start",start).Obj("thread").Str("id");
                         if(String.IsNullOrEmpty(id)) throw new Exception("未取得新对话 ID");
+                    } else if(job.Kind=="newchat") {
+                        cancellation.ThrowIfCancellationRequested();
+                        string cwd=job.Cwd;
+                        if(String.IsNullOrWhiteSpace(cwd)) {
+                            cwd=Path.Combine(NewChatRoot,Guid.NewGuid().ToString("N"));
+                            Directory.CreateDirectory(cwd);
+                        }
+                        var start=new Map{{"cwd",cwd},{"ephemeral",false}};
+                        if(job.Model!="") start["model"]=job.Model;
+                        cancellation.ThrowIfCancellationRequested();
+                        requested=true;
+                        id=server.Call("thread/start",start,finishRequest:true).Obj("thread").Str("id");
+                        if(String.IsNullOrEmpty(id)) throw new Exception("未取得新对话 ID");
                     }
-                    var p=new Map {{"threadId",id},{"input",new[]{new{type="text",text=job.Hello?"hello":job.Text}}}};
+                    var input=job.Hello?new object[]{new{type="text",text="hello"}}:Attachments.BuildInput(job.Text,job.Files);
+                    var p=new Map {{"threadId",id},{"input",input}};
                     if(job.Model!="") p["model"]=job.Model;
                     if(job.Effort!="") p["effort"]=job.Effort;
                     cancellation.ThrowIfCancellationRequested();
@@ -272,6 +403,7 @@ internal static class Worker {
     }
     static Outcome Monitor(Server server,Job job,string id,string turn,Action<string,string,string> observed) {
         bool goal=job.Kind=="goal";
+        bool continueOnQuota=job.Kind=="resume" || ((job.Kind=="prompt" || job.Kind=="newchat") && job.ContinueOnLimit);
         var idle=Stopwatch.StartNew();
         var check=Stopwatch.StartNew();
         string last="";
@@ -281,6 +413,7 @@ internal static class Worker {
                 var p=e.Obj("params");
                 string method=e.Str("method");
                 if(p.Str("threadId")!="" && p.Str("threadId")!=id) continue;
+                if(job.Kind=="relay" && (method=="turn/started" || method=="turn/completed") && p.Str("threadId")!=id) continue;
                 Map status=null;
                 if(method=="turn/started" && (goal || turn=="" || turn==p.Obj("turn").Str("id"))) {
                     turn=p.Obj("turn").Str("id");idle.Restart();
@@ -289,8 +422,8 @@ internal static class Worker {
                 if(method=="turn/completed" && (turn=="" || p.Obj("turn").Str("id")==turn)) {
                     var completed=p.Obj("turn");
                     if(observed!=null && p.Str("threadId")==id && completed.Str("id")!="") observed(id,completed.Str("id"),completed.Str("status"));
-                    if(job.Kind=="resume" && Continuation.Limited(p.Obj("turn")))
-                        return new Outcome("再次中断，等待额度",true){FailedTurn=p.Obj("turn").Str("id")};
+                    if((continueOnQuota || job.Kind=="relay") && Continuation.Limited(completed))
+                        return new Outcome("再次中断，等待额度",true){FailedTurn=completed.Str("id")};
                     last=p.Obj("turn").Str("status"); turn=""; idle.Restart();
                     if(!goal) return last=="completed"?new Outcome("已完成",false,true):new Outcome("执行未完成 "+last);
                 }
@@ -307,7 +440,16 @@ internal static class Worker {
                     return new Outcome("需人工确认");
                 }
                 if(status==null) continue;
-                if(status.Str("type")=="systemError") return new Outcome("对话发生错误");
+                if(status.Str("type")=="systemError") {
+                    if(continueOnQuota && turn!="") {
+                        var quotaStop=ConfirmSystemQuotaStop(server,id,turn);
+                        if(quotaStop!=null) {
+                            if(observed!=null) observed(id,turn,"failed");
+                            return quotaStop;
+                        }
+                    }
+                    return new Outcome("对话发生错误");
+                }
                 if(!Idle(status)) {idle.Restart(); continue;}
                 if(idle.Elapsed.TotalSeconds<15) continue;
                 if(!goal) return new Outcome("结果待核对");
@@ -317,6 +459,23 @@ internal static class Worker {
                 return new Outcome("目标停止 "+gs);
             }
         } catch(OperationCanceledException) {return Stop(server,job,id,turn,observed);}
+    }
+    static Outcome ConfirmSystemQuotaStop(Server server,string id,string turn) {
+        const int timeout=3000;
+        try {
+            var latest=Continuation.Latest(server,id,timeoutMs:timeout);
+            // A thread status change can arrive before the current turn is stored as failed.
+            if(latest.Str("id")==turn && latest.Str("status")=="inProgress") {
+                Thread.Sleep(200);
+                latest=Continuation.Latest(server,id,timeoutMs:timeout);
+            }
+            if(latest.Str("id")!=turn || !Continuation.Limited(latest)) return null;
+            var quota=server.Limits(timeout);
+            if(quota.Five==0)
+                return new Outcome("再次中断，等待额度",true){FailedTurn=turn,NextQuotaCheck=quota.Reset};
+        } catch(OperationCanceledException) {throw;}
+        catch(Exception) { /* The original system error still applies if verification fails. */ }
+        return null;
     }
     static Outcome Stop(Server server,Job job,string id,string turn,Action<string,string,string> observed) {
         bool goalPaused=true;

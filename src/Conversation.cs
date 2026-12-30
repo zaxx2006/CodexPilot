@@ -39,7 +39,9 @@ internal class Conversation {
             When=ts>0 && ts<253402300800L?Json.Local(ts).ToString("MM/dd HH:mm"):""};
     }
     public static Page ReadPage(Server s,string cursor,bool created=false,string[] ids=null) {
-        var args=new Map{{"limit",ids==null?60:100},{"currentAccountOnly",true},{"sortKey",created?"created_at":"updated_at"},{"sortDirection","desc"},
+        // The manual picker follows the local history across logins. Discovery.Scan
+        // has its own account-scoped request for unattended monitoring.
+        var args=new Map{{"limit",ids==null?60:100},{"currentAccountOnly",false},{"archived",false},{"sortKey",created?"created_at":"updated_at"},{"sortDirection","desc"},
             {"sourceKinds",new[]{"cli","vscode","appServer"}}};
         if(ids!=null) args["includedThreadIds"]=ids;
         if(!String.IsNullOrEmpty(cursor)) args["cursor"]=cursor;

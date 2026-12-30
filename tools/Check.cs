@@ -24,43 +24,63 @@ internal static class CheckApp {
         if(issue!="") return "[未就绪] "+issue;
         if(app.Paused) return "[未就绪] 已暂停调度";
         if(job.Automatic && !app.Monitor.Includes(job)) return "[未就绪] 全局监控已关闭或已排除";
-        if(job.Kind=="prompt") return "[单次发送] 不是自动续跑任务";
-        if(job.Kind!="resume" && job.Kind!="goal") return "[未就绪] 任务类型未知";
-        if(thread.Str("id")!=job.Thread) return "[待核对] 目标对话与返回记录不一致";
-        string model=job.Model==""?thread.Str("model"):job.Model;
+        if(job.Kind=="prompt" && !job.ContinueOnLimit) return "[单次发送] 不是自动续跑任务";
+        if(job.Kind!="resume" && job.Kind!="goal" && job.Kind!="prompt" && job.Kind!="newchat") return "[未就绪] 任务类型未知";
+        if(job.Kind=="newchat") {
+            if(!String.IsNullOrWhiteSpace(job.Cwd) && !Directory.Exists(job.Cwd)) return "[未就绪] 工作目录不存在";
+        } else if(thread.Str("id")!=job.Thread) return "[待核对] 目标对话与返回记录不一致";
+        if(job.Kind=="newchat" || job.Kind=="prompt") {
+            if(Attachments.Missing(job.Files)!="") return "[未就绪] 附件文件不存在";
+        }
+        string model=job.Model==""?(job.Kind=="newchat"?"":thread.Str("model")):job.Model;
         if((job.Model!="" || job.Effort!="") && (model=="" || !ModelInfo.Supports(models,model,job.Effort)))
             return "[待核对] 当前账号未确认模型或推理强度可用";
-        if(job.Kind=="resume" && String.IsNullOrWhiteSpace(job.Text)) return "[未就绪] 缺少续跑提示词";
+        if((job.Kind=="resume" || job.Kind=="prompt" || job.Kind=="newchat") && String.IsNullOrWhiteSpace(job.Text)) return "[未就绪] 缺少提示词";
         if(job.Kind=="goal") {
             if(job.GoalId!="" && job.GoalId!=goal.Str("createdAt")) return "[未就绪] 目标已经更换";
             if(goal.Str("status")=="active") return "[监控中] Goal 仍处于活动状态";
             if(goal.Str("status")!="usageLimited") return "[未就绪] 未发现 Goal 额度中断";
-        } else {
+        } else if(job.Kind=="resume") {
             if(goal.Str("status")!="" && goal.Str("status")!="complete") return "[未就绪] 存在未结束 Goal";
             if(job.WatchTurn!="" && job.WatchTurn!=turn.Str("id")) return "[未就绪] 对话已更新，请重新核对目标";
-            if(turn.Str("status")=="inProgress") return "[监控中] 对话进行中，尚未发生额度中断";
+            if(Continuation.MayBeRunning(turn)) return "[监控中] 对话可能仍在执行，等待轮次结束";
             if(!Continuation.Limited(turn)) return "[未就绪] 最新一轮未明确记录额度耗尽";
             if(app.Continued.StrValue(job.Thread)==turn.Str("id")) return "[未就绪] 本轮已处理，防止重复发送";
         }
         if(quota==null) return "[待核对] 无法核实额度";
-        if(!quota.Allowed) return quota.Five==0 || quota.Week==0?"[等待额度] 已识别中断，额度恢复后再检查":"[待核对] 账户受限或额度待确认";
+        if(!quota.Allowed) return quota.Five==0 || quota.Week==0?
+            (job.Kind=="newchat"?"[等待额度] 额度恢复后将新建对话并发送":job.Kind=="prompt"?"[等待额度] 额度恢复后将发送提示词并在耗尽时续跑":"[等待额度] 已识别中断，额度恢复后再检查"):
+            "[待核对] 账户受限或额度待确认";
         if(job.RetryAt>now) return "[等待重试] "+Time(job.RetryAt);
         if(job.Status=="准备中") return "[等待调度] 正在进行启动前核验";
         if(job.Status=="待核对对话" || job.Status.Contains("读取失败")) return "[待核对] 调度器尚未成功读取本轮，请刷新";
         if(job.Kind=="resume" && job.WaitUntil>now) return "[等待重试] "+Time(job.WaitUntil);
-        string status=thread.Obj("status").Str("type");
-        if((status!="idle" && status!="notLoaded") || turn.Str("status")=="inProgress" || job.Status.Contains("占用") || job.Status.Contains("忙碌")) return "[等待调度] 对话忙碌或当前不可用";
+        if(job.Kind!="newchat") {
+            string status=thread.Obj("status").Str("type");
+            if((status!="idle" && status!="notLoaded") || Continuation.MayBeRunning(turn) || job.Status.Contains("占用") || job.Status.Contains("忙碌")) return "[等待调度] 对话忙碌或当前不可用";
+        }
         if(app.Jobs.Any(j=>j!=job && j.Enabled && (j.Started || j.Status=="准备中" || j.Status=="等待调度" || j.Status.Contains("占用") || j.Status.Contains("忙碌")) &&
-            (j.Rank<job.Rank || j.Thread==job.Thread))) return "[等待调度] 优先级或同一对话占用";
+            (j.Rank<job.Rank || (job.Thread!="" && j.Thread==job.Thread)))) return "[等待调度] 优先级或同一对话占用";
         return "[可续跑] 当前只读检查通过，等待调度";
     }
     internal static string Report(State app,string issue,CancellationToken cancellation) {
         var details=new StringBuilder();
-        var jobs=app.Jobs.Where(j=>j.Kind=="resume" || j.Kind=="goal").OrderBy(j=>j.Rank).ToList();
+        var jobs=app.Jobs.Where(j=>j.Kind=="resume" || j.Kind=="goal" || j.Kind=="newchat" || (j.Kind=="prompt" && j.ContinueOnLimit)).OrderBy(j=>j.Rank).ToList();
+        var relays=app.Jobs.Where(j=>j.Relay!=null).ToList();
+        bool relayUnlocked=relays.Count>0 && RelayUnlock.IsUnlocked(app.RelayUnlockToken);
         int verified=0,active=0,watching=0,enabled=jobs.Count(j=>j.Enabled);
-        if(enabled==0) details.AppendLine("当前没有已启用的续跑任务。添加任务后请勾选「保存后启用」。");
+        if(enabled==0 && !relays.Any(j=>j.Enabled)) details.AppendLine("当前没有已启用的续跑或接力任务。");
         details.AppendLine("检查时间  "+Time(Json.Now));
         details.AppendLine("调度器  "+(issue==""?"正常":issue));
+        foreach(var job in relays) {
+            details.AppendLine().AppendLine(job.Name+"  ·  双账号接力");
+            if(!relayUnlocked) {details.AppendLine(RelayUnlock.Required);continue;}
+            details.AppendLine(job.Relay.AccountLabel+"  ·  "+job.Status+
+                (job.RetryAt>Json.Now?"  ·  下次检查 "+Time(job.RetryAt):""));
+            if(job.Thread!="") details.AppendLine("原对话  "+job.Thread);
+            if(job.Relay.Bound) details.AppendLine("已核对两个不同的登录账号");
+            if(job.Evidence!=null) details.AppendLine("最近执行记录  "+Time(job.Evidence.At)+"  ·  "+EvidenceLabel(job.Evidence.Status));
+        }
         try {
             details.AppendLine("Codex CLI  "+Server.Find());
             using(var server=new Server(cancellation)) {
@@ -72,8 +92,9 @@ internal static class CheckApp {
                 if(jobs.Any(j=>j.Enabled && (j.Model!="" || j.Effort!=""))) models=ModelInfo.List(server);
                 foreach(var job in jobs) {
                     cancellation.ThrowIfCancellationRequested();
-                    details.AppendLine().AppendLine(job.Name+"  ·  "+job.Label+"  ·  "+Id(job.Thread));
-                    details.AppendLine("配置  "+(job.Enabled?"已启用":"已停用")+"  ·  "+(job.Model==""?"沿用对话":job.Model)+" / "+(job.Effort==""?"沿用强度":job.Effort));
+                    details.AppendLine().AppendLine(job.Name+"  ·  "+job.Label+(job.Kind=="newchat"?"":"  ·  "+Id(job.Thread)));
+                    details.AppendLine("配置  "+(job.Enabled?"已启用":"已停用")+"  ·  "+(job.Model==""?(job.Kind=="newchat"?"默认模型":"沿用对话"):job.Model)+" / "+(job.Effort==""?"沿用强度":job.Effort));
+                if(job.Kind=="newchat") details.AppendLine("工作目录  "+(String.IsNullOrWhiteSpace(job.Cwd)?"不使用项目，启动时创建":Value(job.Cwd))+(job.Files!=null && job.Files.Count>0?"  ·  附件 "+job.Files.Count+" 个":""));
                     if(job.StopRule!=null) details.AppendLine("定时停止  "+Time(job.StopRule.At)+
                         (job.StopRule.Detail==""?"":"  ·  "+job.StopRule.Detail));
                     if(job.Evidence!=null && job.Evidence.Thread==job.Thread) {
@@ -95,12 +116,15 @@ internal static class CheckApp {
                         continue;
                     }
                     try {
-                        var thread=server.Call("thread/read",new{threadId=job.Thread}).Obj("thread");
-                        var turn=Continuation.Latest(server,job.Thread);
-                        var goal=server.Goal(job.Thread);
-                        var error=turn.Obj("error").Str("codexErrorInfo");
-                        details.AppendLine("最近轮次  "+Value(turn.Str("status"))+(error==""?"":" / "+error)+
-                            (goal==null?"":"  ·  Goal "+goal.Str("status")));
+                        Map thread=null,turn=null,goal=null;
+                        if(job.Kind!="newchat") {
+                            thread=server.Call("thread/read",new{threadId=job.Thread}).Obj("thread");
+                            turn=Continuation.Latest(server,job.Thread);
+                            goal=server.Goal(job.Thread);
+                            var error=turn.Obj("error").Str("codexErrorInfo");
+                            details.AppendLine("最近轮次  "+Value(turn.Str("status"))+(error==""?"":" / "+error)+
+                                (goal==null?"":"  ·  Goal "+goal.Str("status")));
+                        }
                         string verdict=Verdict(app,job,q,thread,turn,goal,models,issue,Json.Now);
                         bool canProbe=verdict.StartsWith("[可续跑]") || verdict.StartsWith("[等待额度]") ||
                             verdict.StartsWith("[等待重试]");
@@ -132,7 +156,7 @@ internal static class CheckApp {
             details.AppendLine("[检查未完成] "+Json.Short(e.Message,170));
             details.AppendLine("请核对上方 CLI 路径、Codex 登录和网络。");
         }
-        string summary=enabled==0?"暂无已启用的续跑任务":
+        string summary=enabled==0?(relays.Any(j=>j.Enabled)?"已启用双账号接力，见任务状态":"暂无已启用的续跑任务"):
             "接管通过 "+verified+" 项  ·  已确认执行 "+active+" 项  ·  监控中 "+watching+" 项  ·  待处理 "+(enabled-verified-active-watching)+" 项";
         if(enabled>0 && verified+active==enabled && issue=="") summary="后台续跑条件已核对\n"+summary;
         return summary+"\n\n"+details+"\n接管检查反映当前状态。自动续跑期间请保持开机、联网和唤醒，遇到审批须人工处理。全局任务的已确认执行记录可在运行日志中查阅。";
@@ -143,11 +167,20 @@ internal static class CheckApp {
             case "inProgress":return "已确认启动";
             case "completed":return "已完成";
             case "interrupted":return "已中断";
+            case "usageLimitExceeded":return "额度耗尽";
             case "failed":return "已失败";
             default:return Value(status);
         }
     }
     static void Inspect(Server server,State app,Quota q,Job job,string id,List<ModelInfo> models,string issue) {
+        if(job!=null && job.Kind=="newchat" && String.IsNullOrEmpty(id)) {
+            Line("\n新建对话任务   "+job.Label+"  P"+job.Priority+"  "+(job.Enabled?"已启用":"已停用")+"  "+Json.Short(job.Status,30));
+                    Line("  工作目录   "+(String.IsNullOrWhiteSpace(job.Cwd)?"不使用项目，启动时创建":Value(job.Cwd))+(job.Files!=null && job.Files.Count>0?"  附件 "+job.Files.Count+" 个":""));
+            var cur=Pulse.Read();
+            if(cur==null || !cur.Alive || cur.Paused || cur.Failed) issue="调度器已暂停或无有效心跳，请刷新";
+            Line("  判定       "+Verdict(app,job,q,null,null,null,models,issue,Json.Now));
+            return;
+        }
         Line("\n对话尾号 "+Id(id)+"   "+(job==null?"未列入任务":job.Label+"  P"+job.Priority+"  "+(job.Enabled?"已启用":"已停用")+"  "+Json.Short(job.Status,30)));
         if(job!=null) Line("  下次请求   "+(job.Model==""?"沿用对话":job.Model)+" / "+(job.Effort==""?"默认或沿用":job.Effort));
         try {
@@ -192,7 +225,7 @@ internal static class CheckApp {
                     if(running && !fresh) issue="本次运行尚无有效采样或已断开，请在主程序刷新";
                     if(running && (pulse.Paused || app.Paused)) issue="已暂停调度";
                     Line("最近采样     "+Time(last)+"  间隔 "+app.PollSeconds+" 秒  "+(fresh?"近期有记录":"过期或无记录"));
-                    Line("调度设置     "+(app.Paused?"已暂停":"未暂停")+"   全局监控 "+(app.Monitor.Enabled?"开":"关"));
+                    Line("调度设置     "+(app.Paused?"已暂停":"未暂停")+"   全局监控 "+(app.Monitor.Enabled?"开":"关")+"   防休眠 "+(app.KeepAwake?"开":"关"));
                     if(app.Monitor.Enabled) Line("全局普通对话 "+(!app.Monitor.Chats?"未启用":app.Monitor.AstraMax?"6.3 Astra / max":app.Monitor.Model==""?"沿用对话设置":app.Monitor.Model+" / "+app.Monitor.Effort));
                 }
             } else Line("没有找到本地任务库，请先启动 CodexPilot。");
@@ -208,7 +241,7 @@ internal static class CheckApp {
                 var jobs=app.Jobs.Where(j=>!j.Hello).OrderBy(j=>j.Rank).ToList();
                 var latestPulse=Pulse.Read();
                 if(latestPulse==null || !latestPulse.Alive || latestPulse.Pid!=pulse.Pid || latestPulse.Paused || latestPulse.Failed) issue="调度器状态发生变化或已暂停";
-                if(!jobs.Any(j=>j.Enabled && (j.Kind=="goal" || j.Kind=="resume"))) Line("[未就绪] 没有启用的续跑任务。全局监控开启不代表有目标已接管。");
+                if(!jobs.Any(j=>j.Enabled && (j.Kind=="goal" || j.Kind=="resume" || j.Kind=="newchat" || (j.Kind=="prompt" && j.ContinueOnLimit)))) Line("[未就绪] 没有启用的续跑任务。全局监控开启不代表有目标已接管。");
                 foreach(var job in jobs) Inspect(server,app,q,job,job.Thread,models,issue);
                 Line("\n以上是只读快照。实际启动还取决于对话写入权、网络和审批。");
                 if(interactive) {

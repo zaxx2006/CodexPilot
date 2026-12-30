@@ -80,7 +80,7 @@ internal partial class MainView {
     long scanned;
     string scanWarning="";
     bool Covered(string id) {
-        return state.Jobs.Any(j=>j.Thread==id && (j.Running || j.Kind=="resume" || j.Kind=="goal" || j.Enabled));
+        return state.Jobs.Any(j=>j.Thread==id && (j.Running || j.Kind=="resume" || j.Kind=="goal" || j.Enabled || j.Relay!=null));
     }
     void TrimAutomatic() {
         state.Jobs.RemoveAll(j=>j.Automatic && !j.Running && j.StopRule==null &&
@@ -95,9 +95,10 @@ internal partial class MainView {
     }
     void MonitorDialog() {
         var opt=Json.Codec().Deserialize<WatchOptions>(Json.Codec().Serialize(state.Monitor));
-        var dialog=new Window{Owner=win,Title="全局监控",FontFamily=win.FontFamily,FontSize=14,Foreground=win.Foreground,
+        var dialog=new Window{Owner=win,Title="全局监控",
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=Math.Min(900,SystemParameters.WorkArea.Width),
             Height=Math.Min(670,SystemParameters.WorkArea.Height),MinWidth=690,MinHeight=460};
+        MainView.ApplyTheme(dialog,win);
         var layout=new Grid();
         layout.ColumnDefinitions.Add(new ColumnDefinition());layout.ColumnDefinitions.Add(new ColumnDefinition());
         var picker=new Picker(win,connection,"");

@@ -86,9 +86,10 @@ internal partial class MainView {
         var original=job.StopRule;
         bool canSet=original==null || original.Phase==StopPhase.Scheduled;
         var panel=new StackPanel{Margin=new Thickness(22,14,22,17)};
-        var dialog=new Window{Owner=win,Title="定时停止",FontFamily=win.FontFamily,FontSize=14,Foreground=win.Foreground,
+        var dialog=new Window{Owner=win,Title="定时停止",
             WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,Width=430,
-            SizeToContent=SizeToContent.Height,Content=panel,Background=System.Windows.Media.Brushes.White};
+            SizeToContent=SizeToContent.Height,Content=panel};
+        MainView.ApplyTheme(dialog,win);dialog.Background=System.Windows.Media.Brushes.White;
         panel.Children.Add(new TextBlock{Text=job.Name,FontWeight=FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap});
         panel.Children.Add(new TextBlock{Text="到点停用这条续跑。原对话停止后，等 5 小时额度满额，发送一次 Hello。",
             Foreground=Brush("#52667B"),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,6,0,12)});

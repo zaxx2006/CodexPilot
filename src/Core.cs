@@ -58,9 +58,10 @@ public class StopRule {
     public string Detail="";
 }
 public class Job {
-    public string Id=Guid.NewGuid().ToString("N"), Name="", Kind="prompt", Thread="", Text="", Model="", Effort="";
+    public string Id=Guid.NewGuid().ToString("N"), Name="", Kind="prompt", Thread="", Text="", Model="", Effort="", Cwd="";
+    public List<string> Files=new List<string>();
     public int Priority=1;
-    public bool Enabled=true, Started, Automatic, ReviewRequired;
+    public bool Enabled=true, Started, Automatic, ReviewRequired, ContinueOnLimit;
     public string HelloResult="";
     public string Status="等待检测", At="08:00", GoalId="";
     public string WatchTurn="";
@@ -70,13 +71,15 @@ public class Job {
     public int ConnectionFailures;
     public RunEvidence Evidence;
     public StopRule StopRule;
+    public RelayPlan Relay;
     [ScriptIgnore] public bool Running, Ready;
     [ScriptIgnore] public CancellationTokenSource RunCancellation;
     [ScriptIgnore] public string Ticket="";
     [ScriptIgnore] public bool Hello { get { return Kind=="full" || Kind=="daily"; } }
+    [ScriptIgnore] public bool StartsNew { get { return Hello || Kind=="newchat"; } }
     [ScriptIgnore] public bool CanScheduleStop { get { return Kind=="resume" || Kind=="goal"; } }
     [ScriptIgnore] public int Rank { get { return Hello?int.MaxValue:Priority; } }
-    [ScriptIgnore] public string Label { get { return Kind=="resume"?"普通对话续跑":Kind=="goal"?"Goal 续跑":Kind=="prompt"?"发送提示词":Kind=="full"?"满额 · 新对话":"每日 "+At+" · 新对话"; } }
+    [ScriptIgnore] public string Label { get { return Kind=="resume"?"普通对话续跑":Kind=="goal"?"Goal 续跑":Kind=="relay"?"双账号接力":Kind=="newchat"?(ContinueOnLimit?"新建对话并续跑":"新建对话并发送"):Kind=="prompt"?(ContinueOnLimit?"发送并自动续跑":"发送提示词"):Kind=="full"?"满额 · 新对话":"每日 "+At+" · 新对话"; } }
     public void Arm(DateTime now) {
         Enabled=true; Started=false; Status="等待检测"; Ready=false; GoalId="";WatchTurn="";WaitUntil=0;
         RetryAt=0;ConnectionFailures=0;ReviewRequired=false;
@@ -93,10 +96,22 @@ public class State {
     public bool Unconfirmed;
     public Dictionary<string,string> Continued=new Dictionary<string,string>();
     public bool Paused;
+    public bool KeepAwake=true;
+    public string RelayUnlockToken="";
+    internal bool RelayUnlocked;
     public string LastDay="";
     public long LastHello, LastWindow, FullSince;
     [ScriptIgnore] public bool HasPendingStopRule {
         get { return Jobs.Any(j=>j.StopRule!=null && j.StopRule.Phase!=StopPhase.Sent); }
+    }
+    [ScriptIgnore] public bool HasActiveWork {
+        get {
+            if(Jobs.Any(j=>j.Running)) return true;
+            if(Paused) return false;
+            return Monitor.Enabled || Jobs.Any(j=>j.Enabled && (j.Kind!="relay" || RelayUnlocked)) ||
+                Jobs.Any(j=>j.StopRule!=null && (j.StopRule.Phase==StopPhase.Scheduled ||
+                    j.StopRule.Phase==StopPhase.Waiting || j.StopRule.Phase==StopPhase.Claimed));
+        }
     }
     public State() {}
     public static State New() {
@@ -137,10 +152,10 @@ public class State {
         return Continued.TryGetValue(j.Thread,out id) && j.WatchTurn==id;
     }
     public void Claim(Job j, Quota q,long now) {
-        if(j.Kind=="resume") {
+        if(j.Kind=="resume" || j.Kind=="relay") {
             if(j.WatchTurn=="" || WasSent(j)) throw new InvalidOperationException("本轮未经确认或已处理");
             Continued[j.Thread]=j.WatchTurn;
-            j.WaitUntil=q.Reset>now?q.Reset:now+Math.Max(60,PollSeconds);
+            if(j.Kind=="resume") j.WaitUntil=q.Reset>now?q.Reset:now+Math.Max(60,PollSeconds);
         }
         j.Started=true;
         if(j.Hello) {
@@ -154,12 +169,12 @@ public class State {
     public List<Job> SelectBatch() {
         var batch=new List<Job>();
         if(Paused) return batch;
-        var active=Jobs.Where(j=>j.Running || (j.Enabled && j.Ready)).ToList();
+        var active=Jobs.Where(j=>j.Kind!="relay" && (j.Running || (j.Enabled && j.Ready))).ToList();
         if(active.Count==0) return batch;
         int rank=active.Min(j=>j.Rank);
-        var occupied=new HashSet<string>(active.Where(j=>j.Running).Select(j=>j.Thread),StringComparer.OrdinalIgnoreCase);
+        var occupied=new HashSet<string>(active.Where(j=>j.Running).Select(j=>j.Thread==""?j.Id:j.Thread),StringComparer.OrdinalIgnoreCase);
         foreach(var j in active.Where(j=>!j.Running && j.Rank==rank)) {
-            if(!occupied.Add(j.Thread)) { j.Status="对话忙碌"; continue; }
+            if(!occupied.Add(j.Thread==""?j.Id:j.Thread)) { j.Status="对话忙碌"; continue; }
             batch.Add(j);
         }
         return batch;
@@ -172,6 +187,9 @@ public class State {
             j.StopRule.Detail="上次发送结果待核对";
             j.Enabled=false;
         }
+        foreach(var j in Jobs.Where(j=>j.Kind=="relay" && (j.Thread=="" || j.Relay==null || !j.Relay.Bound))) {
+            j.Enabled=false;j.Status="请编辑任务并选择原对话和两个账号";
+        }
         foreach(var j in Jobs.Where(j=>j.Started)) {
             j.Enabled=false; j.Started=false; j.ReviewRequired=true; j.Status="上次中断，请核对";
         }
@@ -182,6 +200,21 @@ internal class PointData {
     public int Five,Week,Interval=30;
     public bool Follows(long previous) {
         return previous>0 && T>previous && T-previous<=Interval+Math.Min(90L,Math.Max(15L,Interval/3));
+    }
+    public static PointData Nearest(List<PointData> data,double time,double edgeTolerance) {
+        int low=0,high=data.Count;
+        while(low<high) {
+            int mid=low+(high-low)/2;
+            if(data[mid].T<time) low=mid+1;
+            else high=mid;
+        }
+        var before=low>0?data[low-1]:null;
+        var after=low<data.Count?data[low]:null;
+        var nearest=after;
+        if(before!=null && (after==null || time-before.T<after.T-time)) nearest=before;
+        if(nearest==null) return null;
+        bool continuous=before!=null && after!=null && after.Follows(before.T);
+        return continuous || Math.Abs(nearest.T-time)<=edgeTolerance?nearest:null;
     }
     public static long FullTime(List<PointData> data) {
         long sum=0;

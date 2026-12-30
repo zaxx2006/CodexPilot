@@ -4,8 +4,11 @@
 *.db-*
 *.log
 *.user
+*.TMP
+*.tmp
 .vs/
 bin/
 obj/
+/release/
 /reference/
 /HANDOFF.md

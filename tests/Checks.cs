@@ -13,15 +13,15 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 namespace CodexPilot {
 internal static class Tests {
     static int n;
-    static void Expect(bool ok,string name) {
+    internal static void Expect(bool ok,string name) {
         if(!ok) throw new Exception("FAILED: "+name);
         Console.WriteLine("PASS "+name); n++;
     }
     static Map Parse(string s){return (Map)Json.Codec().DeserializeObject(s);}
-    static object Limits(int used=0) {
+    static object Limits(int used=0,int weeklyUsed=10) {
         return new {ordinaryUsageAllowed=true,rateLimits=new{limitId="codex",
             primary=new {usedPercent=used,windowDurationMins=300,resetsAt=Json.Now+3600},
-            secondary=new {usedPercent=10,windowDurationMins=10080,resetsAt=Json.Now+86400}}};
+            secondary=new {usedPercent=weeklyUsed,windowDurationMins=10080,resetsAt=Json.Now+86400}}};
     }
     static void Reply(object o) {Console.WriteLine(Json.Codec().Serialize(o));Console.Out.Flush();}
     // This child only exchanges JSON over pipes with the test client.
@@ -29,7 +29,21 @@ internal static class Tests {
         Console.SetIn(new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false),false));
         Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)));
         string line; bool resumed=false,attached=false,loseHelloResponse=false;
-        string activeTurn="",goalStatus="usageLimited";
+        string activeTurn="",goalStatus="usageLimited",systemErrorThread="";
+        bool quotaRestored=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_SYSTEM_QUOTA_RESTORED")=="1";
+        int systemErrorReads=0;
+        string home=Environment.GetEnvironmentVariable("CODEX_HOME")??"";
+        string profile=Path.GetFileName(home);
+        string auth=Path.Combine(home,"auth.json");
+        string keyring=Path.Combine(home,"test-keyring.txt");
+        string login=profile.StartsWith("pilot-switch-test-",StringComparison.Ordinal)?
+            (File.Exists(auth)?File.ReadAllText(auth):File.Exists(keyring)?File.ReadAllText(keyring):"signed-out"):"";
+        bool relayOne=profile=="pilot-relay-one" || profile=="pilot-relay-same";
+        bool relayTwo=profile=="pilot-relay-two";
+        bool experimental=false;
+        string relayPath=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PATH");
+        string previous=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_RELAY_TURN")??"source";
+        string relayTurn=previous+"-next";
         while((line=Console.ReadLine())!=null) {
             if(line=="" || line=="\uFEFF") continue;
             var m=Parse(line);var p=m.Obj("params");int id=m.Num("id");var method=m.Str("method");
@@ -37,25 +51,79 @@ internal static class Tests {
             object result=new {};
             var tid=p.Str("threadId");
             switch(method) {
-                case "initialize":Console.WriteLine("Mock App Server starting");Console.Out.Flush();break;
-                case "account/read":result=new{userId="simulated",account=new{type="chatgpt",workspaceName="demo"}};break;
+                case "initialize":experimental=Equals(p.Obj("capabilities").Get("experimentalApi"),true);
+                    Console.WriteLine("Mock App Server starting");Console.Out.Flush();break;
+                case "account/login/start":
+                    if(p.Str("type")!="chatgpt") throw new Exception("unexpected login type");
+                    Reply(new{method="account/login/completed",@params=new{loginId="other",success=false}});
+                    result=new{type="chatgpt",loginId="mine",authUrl="https://auth.openai.com/authorize?test=secret"};
+                    if(profile!="login-cancel")
+                        Reply(new{method="account/login/completed",@params=new{loginId="mine",success=profile!="login-error"}});
+                    break;
+                case "account/login/cancel":if(p.Str("loginId")!="mine") throw new Exception();break;
+                case "account/read":
+                    if(profile=="login-lost") break;
+                    if(login=="signed-out") break;
+                    result=new{userId=login!=""?login:relayOne?"relay-account-one":relayTwo?"relay-account-two":"simulated",
+                    account=new{type="chatgpt",email=profile+"@example.test",planType="plus",workspaceName="demo"}};break;
                 case "model/list":result=new{data=new[]{
                     new{model=Server.Astra,displayName="GPT-6.3 Astra",defaultReasoningEffort="high",supportedReasoningEfforts=new[]{new{reasoningEffort="high"},new{reasoningEffort="max"}}},
                     new{model="test-model",displayName="Test",defaultReasoningEffort="medium",supportedReasoningEfforts=new[]{new{reasoningEffort="medium"}}}}};break;
-                case "account/rateLimits/read": result=Limits(Environment.GetEnvironmentVariable("CODEXPILOT_TEST_EXHAUSTED")=="1"?100:0);break;
-                case "thread/list":result=new {data=new[]{
+                case "account/rateLimits/read":
+                    if(login=="signed-out") {
+                        Reply(new{id=id,error=new{message="login required"}});
+                        continue;
+                    }
+                    if(login!="") {result=Limits(login=="account-a"?20:60);break;}
+                    if(systemErrorThread!="") {result=systemErrorThread=="normal-system-weekly"?Limits(50,100):Limits(100);break;}
+                    string flag=relayOne?"CODEXPILOT_TEST_RELAY_ONE_READY":"CODEXPILOT_TEST_RELAY_TWO_READY";
+                    result=Limits(Environment.GetEnvironmentVariable("CODEXPILOT_TEST_EXHAUSTED")=="1" ||
+                        ((relayOne || relayTwo) && Environment.GetEnvironmentVariable(flag)!="1")?100:0);break;
+                case "thread/list":
+                    if((p.Num("limit")==60 || p.ContainsKey("includedThreadIds")) && !Equals(p.Get("currentAccountOnly"),false))
+                        throw new Exception("manual picker must include other local accounts");
+                    if(p.Num("limit")==100 && !p.ContainsKey("includedThreadIds") && !Equals(p.Get("currentAccountOnly"),true))
+                        throw new Exception("automatic scan must stay on current account");
+                    result=new {data=new[]{
                     new{id="01234567-1122-3344-5566-778899aabbcc",name="测试任务",preview="整理实验曲线",cwd=@"C:\Demo\report",updatedAt=Json.Now},
                     new{id="01234567-1122-3344-5566-778899aabbdd",name="回归分析",preview="分析样本数据与拟合误差",cwd=@"C:\Demo\data",updatedAt=Json.Now-600}}};break;
                 case "thread/goal/get":
+                    if(tid.StartsWith("relay-")) break;
                     if(tid.EndsWith("cc")) result=new{goal=new{status="active",createdAt=23}};
                     else if(tid=="goal-stop") result=new{goal=new{status=goalStatus,createdAt=23}};
                     else if(!tid.StartsWith("normal") && !tid.EndsWith("dd")) result=new{goal=new{status=resumed?"complete":"usageLimited",createdAt=23}};break;
                 case "thread/read":
+                    if(tid=="relay-missing" || (relayTwo && !attached && tid=="relay-original")) {
+                        Reply(new{id=id,error=new{message="no rollout found for thread id "+tid}});
+                        continue;
+                    }
+                    if(tid.StartsWith("relay-")) {
+                        result=new{thread=new{id=tid,path=@"\\?\"+relayPath,status=new{type="idle"}}};break;
+                    }
                     if(tid=="normal-hello-lost") loseHelloResponse=true;
                     result=new {thread=new {id=tid,model=Server.Astra,status=new{type=activeTurn==""?"idle":"active"}}};break;
                 case "thread/turns/list":
+                    if(tid==systemErrorThread || (quotaRestored && tid=="normal-system-limit")) {
+                        if(tid=="normal-system-no-detail") {
+                            Reply(new{id=id,error=new{message="turn detail unavailable"}});
+                            continue;
+                        }
+                        bool pending=tid=="normal-system-late" && systemErrorReads++==0;
+                        result=new{data=new[]{new{id=tid=="normal-system-other-turn"?"source":"turn-1",status=pending?"inProgress":"failed",
+                            error=new{codexErrorInfo=tid=="normal-system-other-error"?"internalServerError":"usageLimitExceeded"}}}};
+                        break;
+                    }
+                    if(tid.StartsWith("relay-")) {
+                        string status=tid=="relay-active"?"inProgress":tid=="relay-done"?"completed":(tid=="relay-stop" || tid=="relay-external")?"interrupted":"failed";
+                        result=new{data=new[]{new{id=attached && tid=="relay-race"?"newer":previous,status=status,completedAt=tid=="relay-external"?(long?)null:Json.Now,
+                            error=new{codexErrorInfo=tid=="relay-error"?"rateLimitExceeded":"usageLimitExceeded"}}}};
+                        break;
+                    }
                     if(p.Str("itemsView")=="notLoaded") {result=new {data=new[]{new{id="open",status="inProgress"}}};break;}
                     if(tid=="normal-external-live") {result=new {data=new[]{new{id="open",status="inProgress"}}};break;}
+                    if(tid=="normal-external-pending" || (tid=="normal-external-race" && attached) || tid=="normal-external-ended") {
+                        result=new{data=new[]{new{id="open",status="interrupted",completedAt=tid=="normal-external-ended"?(long?)Json.Now:null}}};break;
+                    }
                     if(tid=="goal-stop" && activeTurn!="") {result=new {data=new[]{new{id=activeTurn,status="inProgress"}}};break;}
                     if(tid.StartsWith("normal")) {
                         result=new{data=new[]{new{id=tid=="normal-race" && attached?"changed":"source",status="failed",error=new{codexErrorInfo="usageLimitExceeded"}}}};break;
@@ -64,15 +132,37 @@ internal static class Tests {
                     new{type="userMessage",content=new[]{new{type="text",text="请按组统计误差。"}}},
                     new{type="agentMessage",text="已完成分组统计，并导出报表。"}}}}};break;
                 case "thread/resume":
+                    if(tid=="normal-external-pending") throw new Exception("must not take over an occupied conversation");
+                    if(tid.StartsWith("relay-")) {
+                        if(!experimental || p.Str("modelProvider")!="openai" || p.Str("path")!=@"\\?\"+relayPath || !File.Exists(relayPath))
+                            throw new Exception("must resume authoritative path");
+                        if(tid!="relay-locked") {
+                            attached=true;
+                            result=new{thread=new{id=tid=="relay-wrong"?"different":tid,path=tid=="relay-copy"?relayPath+"-copy":relayPath}};
+                            break;
+                        }
+                    }
                     if(tid=="normal-retry") return;
-                    if(tid=="normal-busy") {
+                    if(tid=="normal-busy" || tid=="relay-locked") {
                         Reply(new{id=id,error=new{message="thread already has an active writer"}});
                         continue;
                     }
                     attached=true;result=new {thread=new{id=tid}};break;
                 case "thread/start":
-                    if(p.Str("sandbox")!="read-only" || p.Str("ephemeral")!="False") throw new Exception();
-                    result=new {thread=new{id="new-thread"}};break;
+                    if(relayOne || relayTwo) throw new Exception("relay must never create a conversation");
+                    if(p.Str("ephemeral")!="False") throw new Exception();
+                    if(String.Equals(p.Str("cwd"),Discovery.HelloFolder,StringComparison.OrdinalIgnoreCase)) {
+                        if(p.Str("sandbox")!="read-only") throw new Exception();
+                        result=new {thread=new{id="new-thread"}};break;
+                    }
+                    if(p.Str("cwd")=="" || p.ContainsKey("sandbox")) throw new Exception("newchat must pass cwd and preserve the configured sandbox");
+                    if(String.Equals(Path.GetDirectoryName(p.Str("cwd")),Worker.NewChatRoot,StringComparison.OrdinalIgnoreCase)) {
+                        string folder=Path.GetFileName(p.Str("cwd"));
+                        Guid key;
+                        if(!Guid.TryParseExact(folder,"N",out key) || !Directory.Exists(p.Str("cwd"))) throw new Exception("missing private new-chat cwd");
+                        result=new {thread=new{id="newchat-local-"+folder}};break;
+                    }
+                    result=new {thread=new{id=p.Str("cwd").EndsWith("newchat-again",StringComparison.OrdinalIgnoreCase)?"newchat-again":"newchat-thread"}};break;
                 case "thread/goal/set":
                     if(p.ContainsKey("objective")) throw new Exception();
                     if(tid=="goal-stop") {
@@ -86,10 +176,25 @@ internal static class Tests {
                     if(p.Str("status")!="active") throw new Exception();
                     resumed=true;break;
                 case "turn/start":
+                    if(relayOne || relayTwo) {
+                        string prompt=p.Rows("input").Single().Str("text");
+                        if(!attached || p.ContainsKey("cwd") || prompt!="测试接力" ||
+                            (tid!="relay-original" && tid!="relay-uncertain")) throw new Exception("wrong relay target");
+                        if(tid=="relay-uncertain") return;
+                        result=new{turn=new{id=relayTurn}};break;
+                    }
+                    if(tid=="normal-system-limit" && quotaRestored) {
+                        if(p.Rows("input").Single().Str("text")!=Continuation.DefaultText) throw new Exception("must resume the failed turn");
+                        result=new{turn=new{id="turn-2"}};break;
+                    }
                     if(tid=="normal-send-lost") return;
                     if(tid=="new-thread" && loseHelloResponse) return;
                     if(tid=="normal-max" && (p.Str("model")!=Server.Astra || p.Str("effort")!="max")) throw new Exception("wrong request");
-                    if(p.Rows("input").Single().Str("text")!=(tid=="new-thread"?"hello":"测试\n内容")) throw new Exception();
+                    if(tid=="newchat-thread" || tid=="newchat-again" || tid.StartsWith("newchat-local-",StringComparison.Ordinal)) {
+                        var items=p.Rows("input").ToList();
+                        if(items.Count==0 || items[0].Str("type")!="text" || !items[0].Str("text").Contains("测试\n内容"))
+                            throw new Exception("newchat input missing text");
+                    } else if(p.Rows("input").Single().Str("text")!=(tid=="new-thread"?"hello":"测试\n内容")) throw new Exception();
                     if(tid.StartsWith("normal-stop")) activeTurn="turn-1";
                     result=new {turn=new{id="turn-1"}};break;
                 case "turn/interrupt":
@@ -112,10 +217,27 @@ internal static class Tests {
                 }
             }
             if(method=="turn/start" || (method=="thread/goal/set" && p.Str("status")=="active")) {
+                if(tid=="normal-system-limit" && quotaRestored) {
+                    Reply(new{method="turn/completed",@params=new{threadId=tid,turn=new{id="turn-2",status="completed"}}});
+                    continue;
+                }
+                if(relayOne || relayTwo) {
+                    string turn=relayTurn;
+                    Reply(new{method="turn/started",@params=new{threadId=tid,turn=new{id=turn}}});
+                    if(Environment.GetEnvironmentVariable("CODEXPILOT_TEST_RELAY_DONE")!="1") Reply(new{method="turn/completed",@params=new{threadId=tid,
+                        turn=new{id=turn,status="failed",error=new{codexErrorInfo="usageLimitExceeded"}}}});
+                    else Reply(new{method="turn/completed",@params=new{threadId=tid,turn=new{id=turn,status="completed"}}});
+                    continue;
+                }
                 Reply(new{method="turn/started",@params=new{threadId=tid,turn=new{id="turn-1"}}});
                 if(activeTurn!="") continue;
+                if(tid.StartsWith("normal-system-")) {
+                    systemErrorThread=tid;
+                    Reply(new{method="thread/status/changed",@params=new{threadId=tid,status=new{type="systemError"}}});
+                    continue;
+                }
                 if(tid=="approval") Reply(new{id=77,method="item/commandExecution/requestApproval",@params=new{threadId=tid}});
-                else if(tid=="normal-again") Reply(new{method="turn/completed",@params=new{threadId=tid,turn=new{id="turn-1",status="failed",error=new{codexErrorInfo="usageLimitExceeded"}}}});
+                else if(tid=="normal-again" || tid=="newchat-again") Reply(new{method="turn/completed",@params=new{threadId=tid,turn=new{id="turn-1",status="failed",error=new{codexErrorInfo="usageLimitExceeded"}}}});
                 else Reply(new{method="turn/completed",@params=new{threadId=tid,turn=new{id="turn-1",status="completed"}}});
             }
         }
@@ -128,9 +250,10 @@ internal static class Tests {
             {"app-server-project-id-by-legacy-project-id-by-host",new Map{{"local",new Map{{"b","native"}}}}}
         };
         var sidebar=Sidebar.Parse(meta);
+        Expect(sidebar.Projects().Count==1 && sidebar.Projects()[0].Name=="B" && sidebar.Projects()[0].Path==@"D:\B","project options parsed in order");
         var rows=new[]{new Conversation{Id="x",Updated=19,Created=1},new Conversation{Id="y",Updated=10,Created=9},
             new Conversation{Id="z",Updated=1,Created=3},new Conversation{Id="w",ProjectId="native",Updated=6,Created=2},
-            new Conversation{Id="r",Directory=@"D:\B\data",Updated=11,Created=5},new Conversation{Id="s",Updated=50,Created=8}};
+            new Conversation{Id="r",Directory=@"\\?\D:\B\data",Updated=11,Created=5},new Conversation{Id="s",Updated=50,Created=8}};
         foreach(var item in rows) sidebar.Resolve(item);
         Expect(String.Concat(Sidebar.Sorted(rows,0).Select(row=>row.Id))=="zyrwxs","pin order + projects + fallback");
         Expect(Sidebar.Sorted(rows,1).First().Id=="s" && Sidebar.Sorted(rows,2).First().Id=="y","updated / created sorting");
@@ -186,6 +309,17 @@ internal static class Tests {
         Expect(verdict().StartsWith("[未就绪]"),"paused is never ready");
         app.Paused=false;turn["status"]="completed";
         Expect(verdict().StartsWith("[未就绪]"),"completed is never ready");
+        var promptJob=new Job{Kind="prompt",Thread="abc",Text="go"};
+        turn["status"]="interrupted";
+        Expect(CheckApp.Verdict(app,promptJob,quota,thread,turn,null,models,"",Json.Now).StartsWith("[单次发送]"),
+            "plain prompt stays one-shot in check");
+        promptJob.ContinueOnLimit=true;
+        Expect(CheckApp.Verdict(app,promptJob,quota,thread,turn,null,models,"",Json.Now).StartsWith("[可续跑]"),
+            "auto-continue prompt accepts interrupted thread when quota is allowed");
+        quota.Allowed=false;quota.Five=0;
+        Expect(CheckApp.Verdict(app,promptJob,quota,thread,turn,null,models,"",Json.Now).StartsWith("[等待额度]"),
+            "auto-continue prompt waits cleanly when quota is exhausted");
+        quota.Allowed=true;quota.Five=20;
         using(var pulse=new Pulse()) {
             pulse.Start();pulse.Tick(Json.Now,Json.Now+10,false,false,false);
             Expect(Pulse.Read().Alive,"heartbeat visible");
@@ -236,8 +370,41 @@ internal static class Tests {
             Expect(store.Read(0).Single().Reset==18100 && store.Load().Monitor.Enabled && store.Load().Review.Sent==100,"timeline, opt-in and outstanding review persisted");
         }
     }
+    static void AccountSwitchChecks() {
+        string home=Path.Combine(Path.GetTempPath(),"pilot-switch-test-"+Guid.NewGuid().ToString("N"));
+        string previousHome=Environment.GetEnvironmentVariable("CODEX_HOME");
+        string auth=Path.Combine(home,"auth.json");
+        Directory.CreateDirectory(home);
+        Environment.SetEnvironmentVariable("CODEX_HOME",home);
+        var connection=new ReadConnection();
+        try {
+            File.WriteAllText(auth,"account-a");
+            var before=connection.Query(s=>LoginAccount.Read(s).Key);
+            var initialServer=connection.Query(s=>s);
+            Expect(connection.Query(s=>ReferenceEquals(s,initialServer) && s.Limits().Five==80),
+                "shared connection reuses the server for an unchanged login");
+            File.WriteAllText(auth,"account-b");
+            File.SetLastWriteTimeUtc(auth,DateTime.UtcNow.AddSeconds(-10));
+            var after=connection.Query(s=>LoginAccount.Read(s).Key);
+            Expect(before!="" && after!="" && before!=after &&
+                connection.Query(s=>s.Limits()).Five==40,"shared connection follows a changed login and quota");
+            var uiContext=SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            try {
+                using(var db=new Store(":memory:")) new MainView(db).AccountSwitchChecks(auth);
+            } finally {SynchronizationContext.SetSynchronizationContext(uiContext);}
+        } finally {
+            connection.Close();
+            Environment.SetEnvironmentVariable("CODEX_HOME",previousHome);
+            File.Delete(auth);
+            File.Delete(Path.Combine(home,"test-keyring.txt"));
+            Directory.Delete(home);
+        }
+    }
     static void Integration() {
         Environment.SetEnvironmentVariable("CODEXPILOT_CLI",Assembly.GetExecutingAssembly().Location);
+        AccountSwitchChecks();
+        LoginChecks();
         using(var server=new Server()) {
             var options=ModelInfo.List(server);
             Expect(ModelInfo.Supports(options,Server.Astra,"max") && !ModelInfo.Supports(options,"test-model","max"),"efforts follow model");
@@ -249,16 +416,22 @@ internal static class Tests {
             Expect(Object.ReferenceEquals(hit,saved) && hit.Rows.First().Detail==snippet,"reopening uses shared cache");
             var disk=new Library(path).Load(server,"",false,false);
             Expect(disk.Rows.First().Detail==snippet && !Encoding.UTF8.GetString(File.ReadAllBytes(Directory.GetFiles(path,"*.cache").Single())).Contains("测试任务"),"protected persistent cache roundtrip");
+            var cacheFile=Directory.GetFiles(path,"*.cache").Single();
+            var entropy=Encoding.UTF8.GetBytes(Path.GetFileNameWithoutExtension(cacheFile).Substring("threads-".Length));
+            var legacy=Encoding.UTF8.GetBytes(Json.Codec().Serialize(new{Rows=new object[0],At=Json.Now,Next="old-cursor"}));
+            File.WriteAllBytes(cacheFile,System.Security.Cryptography.ProtectedData.Protect(legacy,entropy,System.Security.Cryptography.DataProtectionScope.CurrentUser));
+            var reloaded=new Library(path).Load(server,"",false,false);
+            Expect(reloaded.AllLocalAccounts && reloaded.Rows.Count>0 && reloaded.Next!="old-cursor","old current-account-only cache cannot hide local history");
             Expect(!Object.ReferenceEquals(hit,lib.Load(server,"",true,false)),"manual refresh bypasses cache");
             foreach(string f in Directory.GetFiles(path,"*.cache")) File.Delete(f);
             Directory.Delete(path);
             var page=Conversation.ReadPage(server,"");
-            Expect(page.Rows.First().Title=="测试任务","read local conversations");
+            Expect(page.Rows.First().Title=="测试任务","manual picker reads all locally accessible accounts");
             Expect(page.Rows[1].Matches("样本") && page.Rows[0].Matches("REPORT"),"search preview and project");
             Expect(page.Rows[0].ReadDetail(server).Contains("分组统计"),"last reply");
             var discovery=new Discovery();
             discovery.Scan(server,new WatchOptions{Enabled=true,Since=Json.Now},new HashSet<string>(),0);
-            Expect(discovery.Jobs.Count==2 && discovery.Jobs[0].Kind=="goal" && discovery.Jobs[1].Kind=="resume","scan active threads without sending");
+            Expect(discovery.Jobs.Count==2 && discovery.Jobs[0].Kind=="goal" && discovery.Jobs[1].Kind=="resume","automatic scan stays on current account without sending");
             var filtered=new Discovery();
             filtered.Scan(server,new WatchOptions{Enabled=true,Since=Json.Now},new HashSet<string>{page.Rows[0].Id},0);
             Expect(filtered.Jobs.Count==1,"manual task takes precedence");
@@ -271,6 +444,14 @@ internal static class Tests {
         Expect(r.Wait && r.Message.Contains("仍在执行"),"one-shot Hello waits for an externally owned active turn");
         r=Worker.Run(new Job{Thread="existing",Text="测试\n内容"},q=>true,id=>accepted=id);
         Expect(r.Success && accepted=="existing","resume + UTF-8 prompt");
+        foreach(string threadId in new[]{"normal-external-pending","normal-external-race","normal-busy"}) {
+            r=Worker.Run(new Job{Thread=threadId,Text="测试\n内容"},q=>{throw new Exception("must not claim an occupied thread");},
+                id=>{throw new Exception("must not send into an occupied thread");});
+            Expect(r.Wait && !r.Success && r.Message.Contains("占用"),
+                "existing-chat prompt waits without sending: "+threadId);
+        }
+        r=Worker.Run(new Job{Thread="normal-external-ended",Text="测试\n内容"},q=>true,id=>accepted=id);
+        Expect(r.Success && accepted=="normal-external-ended","existing-chat prompt can send after the external turn ends");
         r=Worker.Run(new Job{Thread="approval",Text="测试\n内容"},q=>true,id=>accepted=id);
         Expect(!r.Success && r.Message=="需人工确认","stop on approval");
         var normal=new Job{Kind="resume",Thread="normal",WatchTurn="source",Text="测试\n内容"};
@@ -317,10 +498,69 @@ internal static class Tests {
         Environment.SetEnvironmentVariable("CODEXPILOT_TEST_EXHAUSTED","1");
         try {
             reportState.Jobs.RemoveAt(1);
+            reportState.Jobs.Add(new Job{Kind="prompt",ContinueOnLimit=true,Thread="interrupted-thread",Name="发送后自动续跑",Text="测试\n内容"});
             string waiting=CheckApp.Report(reportState,"",CancellationToken.None);
-            Expect(waiting.Contains("后台续跑条件已核对") && waiting.Contains("[等待额度] 接管检查通过"),
-                "exhausted quota can pass handoff checks and still waits for reset");
+            Expect(waiting.Contains("后台续跑条件已核对") && waiting.Contains("[等待额度] 接管检查通过") && waiting.Contains("发送并自动续跑"),
+                "exhausted quota can pass handoff checks for resume and auto-continue prompt");
         } finally {Environment.SetEnvironmentVariable("CODEXPILOT_TEST_EXHAUSTED",null);}
+        var oneShot=Worker.Run(new Job{Kind="prompt",Thread="normal-again",Text="测试\n内容"},q=>true,id=>{});
+        Expect(!oneShot.Wait && oneShot.FailedTurn=="","one-shot prompt does not arm continuation on quota limit");
+        var autoPrompt=Worker.Run(new Job{Kind="prompt",ContinueOnLimit=true,Thread="normal-again",Text="测试\n内容"},q=>true,id=>{});
+        Expect(autoPrompt.Wait && autoPrompt.FailedTurn=="turn-1","auto-continue prompt captures failed turn on quota limit");
+        foreach(var suffix in new[]{"limit","late"}) {
+            var systemLimit=Worker.Run(new Job{Kind="prompt",ContinueOnLimit=true,Thread="normal-system-"+suffix,Text="测试\n内容"},q=>true,id=>{});
+            Expect(systemLimit.Wait && systemLimit.FailedTurn=="turn-1" && systemLimit.NextQuotaCheck>Json.Now,
+                "systemError verifies the current turn and exhausted five-hour window: "+suffix);
+        }
+        foreach(var suffix in new[]{"other-error","other-turn","weekly","no-detail","limit"}) {
+            var failed=Worker.Run(new Job{Kind="prompt",ContinueOnLimit=suffix!="limit",Thread="normal-system-"+suffix,Text="测试\n内容"},q=>true,id=>{});
+            Expect(!failed.Wait && failed.FailedTurn=="" && failed.Message=="对话发生错误","systemError keeps original result: "+suffix);
+        }
+        string newDir=Path.Combine(Path.GetTempPath(),"codexpilot-newchat-"+Guid.NewGuid().ToString("N"));
+        string againDir=Path.Combine(newDir,"newchat-again");
+        Directory.CreateDirectory(againDir);
+        string imgFile=Path.Combine(newDir,"shot.png");
+        string txtFile=Path.Combine(newDir,"note.md");
+        string binFile=Path.Combine(newDir,"doc.pdf");
+        File.WriteAllBytes(imgFile,new byte[]{137,80,78,71});
+        File.WriteAllText(txtFile,"hello spec");
+        File.WriteAllBytes(binFile,new byte[]{37,80,68,70,0,1});
+        try {
+            var built=Attachments.BuildInput("测试\n内容",new List<string>{imgFile,txtFile,binFile});
+            var serialized=Json.Codec().Deserialize<object[]>(Json.Codec().Serialize(built)).OfType<Map>().ToList();
+            Expect(serialized.Count==2 && serialized[0].Str("type")=="text" && serialized[0].Str("text").Contains("hello spec") &&
+                serialized[0].Str("text").Contains("doc.pdf") && serialized[1].Str("type")=="localImage" &&
+                serialized[1].Str("path").EndsWith("shot.png"),"attachments build native localImage + inline text + binary path");
+            string createdId="";
+            var newOk=Worker.Run(new Job{Kind="newchat",Cwd=newDir,Text="测试\n内容",Files=new List<string>{imgFile,txtFile}},
+                q=>true,id=>{createdId=id;});
+            Expect(newOk.Success && createdId=="newchat-thread","newchat starts thread in cwd with attachments");
+            createdId="";
+            try {
+                var noProject=new Job{Kind="newchat",Text="测试\n内容",Files=new List<string>{imgFile,txtFile}};
+                var verdict=CheckApp.Verdict(new State(),noProject,new Quota{Allowed=true,Five=100},null,null,null,null,"",Json.Now);
+                Expect(verdict.StartsWith("[可续跑]"),"newchat without a project passes the readiness check");
+                var local=Worker.Run(noProject,q=>true,id=>{createdId=id;});
+                Expect(local.Success && createdId.StartsWith("newchat-local-",StringComparison.Ordinal),"newchat without a project starts in a dedicated folder and sends attachments");
+            } finally {
+                Guid key;
+                if(createdId.StartsWith("newchat-local-",StringComparison.Ordinal) && Guid.TryParseExact(createdId.Substring(14),"N",out key))
+                    Directory.Delete(Path.Combine(Worker.NewChatRoot,key.ToString("N")));
+            }
+            var newMissing=Worker.Run(new Job{Kind="newchat",Cwd=Path.Combine(newDir,"missing"),Text="测试\n内容"},q=>true,id=>{});
+            Expect(!newMissing.Success && newMissing.Message.Contains("工作目录不存在"),"newchat rejects missing cwd");
+            var newAgain=Worker.Run(new Job{Kind="newchat",ContinueOnLimit=true,Cwd=againDir,Text="测试\n内容"},q=>true,id=>{createdId=id;});
+            Expect(newAgain.Wait && newAgain.FailedTurn=="turn-1" && createdId=="newchat-again","newchat auto-continue captures failed turn");
+            var ncBatch=new State{Jobs=new List<Job>{
+                new Job{Kind="newchat",Cwd=newDir,Text="a",Ready=true,Priority=1},
+                new Job{Kind="newchat",Cwd=againDir,Text="b",Ready=true,Priority=1}}};
+            Expect(ncBatch.SelectBatch().Count==2,"two P1 newchat jobs do not collide on empty thread id");
+            var ncVerdict=CheckApp.Verdict(new State(),new Job{Kind="newchat",Cwd=newDir,Text="go",Files=new List<string>{imgFile}},
+                new Quota{Allowed=false,Five=0},null,null,null,null,"",Json.Now);
+            Expect(ncVerdict.StartsWith("[等待额度]"),"newchat check waits cleanly when quota exhausted");
+        } finally {
+            Directory.Delete(newDir,true);
+        }
 
         using(var stop=new CancellationTokenSource()) {
             r=Worker.Run(new Job{Thread="normal-stop",Text="测试\n内容"},q=>{stop.Cancel();return true;},
@@ -338,8 +578,53 @@ internal static class Tests {
             }
         }
     }
+    static void LoginChecks() {
+        string root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try {
+            var added=LoginAccount.Add(CancellationToken.None,url=>{},root);
+            Expect(LoginAccount.SavedHomes(root).Single()==added.Home &&
+                LoginAccount.Load(added.Home,CancellationToken.None).Key==added.Key,"new managed profile discovered after restart");
+            File.Delete(Path.Combine(added.Home,".pilot-login"));
+            Directory.Delete(added.Home);
+            foreach(var profile in new[]{"login-ok","login-cancel","login-error","login-lost"}) {
+                string home=Directory.CreateDirectory(Path.Combine(root,profile)).FullName;
+                using(var stop=new CancellationTokenSource()) {
+                    bool opened=false;
+                    try {
+                        var account=LoginAccount.Login(home,stop.Token,url=>{
+                            opened=true;
+                            if(profile=="login-cancel") stop.Cancel();
+                        });
+                        var again=LoginAccount.Load(home,stop.Token);
+                        Expect(profile=="login-ok" && opened && again.Key!="" && account.Key==again.Key &&
+                            again.ToString().Contains("login-ok@example.test"),"official login completion matched by ID and remembered after restart");
+                    } catch(OperationCanceledException) {
+                        Expect(profile=="login-cancel" && opened,"cancelling authorization does not select an account");
+                    } catch(InvalidOperationException e) {
+                        Expect((profile=="login-error" || profile=="login-lost") && opened && !e.Message.Contains("secret"),
+                            profile+" rejected without exposing the URL");
+                    }
+                }
+                Directory.Delete(home);
+            }
+        } finally {Directory.Delete(root);}
+        Expect(!LoginAccount.Trusted("https://auth.openai.com.example.org/") && !LoginAccount.Trusted("file:///C:/test") &&
+            LoginAccount.Trusted("https://chatgpt.com/auth/"),"login opens only official HTTPS origins");
+    }
     [STAThread] public static int Main(string[] args) {
         if(args.Length>0 && args[0]=="app-server") {Fake();return 0;}
+        if(args.Length>0 && args[0]=="relay-unlock") {
+            var password=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PASSWORD");
+            Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PASSWORD",null);
+            var token=RelayUnlock.CreateToken(password);
+            Expect(token!=null && token!=password && RelayUnlock.IsUnlocked(token),"supplied release password creates a protected unlock token");
+            using(var db=new Store(":memory:")) {
+                db.Save(new State{RelayUnlockToken=token});
+                Expect(new MainView(db).RelayAccessChecks(),"restart restores a valid unlock and rejects an invalid token");
+            }
+            return 0;
+        }
         if(args.Length==2 && args[0]=="activate-test") {
             using(var signal=EventWaitHandle.OpenExisting(args[1])) Desktop.RequestActivation(signal);
             return 0;
@@ -350,6 +635,18 @@ internal static class Tests {
                 Expect(old.PollSeconds==77 && old.Jobs.Single().Name=="migration" && !old.Monitor.Enabled,"legacy database configuration retained");
                 Expect(db.Read(0).Single().Reset==0 && db.Read(0).Single().Five==73,"legacy history retained without guessing reset times");
             }
+            return 0;
+        }
+        if(args.Length>0 && args[0]=="relay") {
+            Environment.SetEnvironmentVariable("CODEXPILOT_CLI",Assembly.GetExecutingAssembly().Location);
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
+            using(var db=new Store(":memory:")) Expect(new MainView(db).RelayChecks(),"repeated same-thread relay");
+            return 0;
+        }
+        if(args.Length>0 && args[0]=="account") {
+            var current=LoginAccount.Load(null,CancellationToken.None);
+            Expect(current.Key!="" && Directory.Exists(current.Home) &&
+                LoginAccount.Load(current.Home,CancellationToken.None).Key==current.Key,"live current account resolved and confirmed by directory");
             return 0;
         }
         if(args.Length>0 && args[0]=="models") {
@@ -388,6 +685,37 @@ internal static class Tests {
         WindowTests();
         var q1=Quota.Read(Parse(Json.Codec().Serialize(Limits())));
         Expect(Json.Codec().Deserialize<State>("{\"Jobs\":[]}").PollSeconds==600,"old settings default to 10 min");
+        Expect(Json.Codec().Deserialize<State>("{\"Jobs\":[]}").KeepAwake,"old settings default to keep awake enabled");
+        var wakeState=new State();
+        Expect(!wakeState.HasActiveWork,"idle state needs no wake lock");
+        var wakeJob=new Job{Kind="resume",Enabled=true};
+        wakeState.Jobs.Add(wakeJob);
+        Expect(wakeState.HasActiveWork,"enabled task activates wake lock");
+        wakeState.Paused=true;
+        Expect(!wakeState.HasActiveWork,"paused state without running jobs releases wake lock");
+        wakeJob.Running=true;
+        Expect(wakeState.HasActiveWork,"running job retains wake lock until stopped");
+        wakeJob.Running=false;wakeJob.Enabled=false;wakeState.Paused=false;
+        wakeState.Monitor.Enabled=true;
+        Expect(wakeState.HasActiveWork,"global monitor activates wake lock");
+        wakeState.Monitor.Enabled=false;
+        wakeJob.StopRule=new StopRule{Phase=StopPhase.Waiting};
+        Expect(wakeState.HasActiveWork,"waiting stop rule activates wake lock");
+        wakeJob.StopRule.Phase=StopPhase.Review;
+        Expect(!wakeState.HasActiveWork,"review stop rule releases wake lock");
+        var calls=new List<uint>();
+        bool failWake=false;
+        using(var lockObj=new WakeLock(flags=>{calls.Add(flags);return failWake?0u:WakeLock.EsContinuous;})) {
+            Expect(!lockObj.Update(false) && calls.Count==0,"idle wake lock issues no call");
+            Expect(lockObj.Update(true) && lockObj.Active && calls.Last()==(WakeLock.EsContinuous|WakeLock.EsSystemRequired),"acquire wake lock");
+            Expect(!lockObj.Update(true) && calls.Count==1,"redundant acquire skipped");
+            Expect(lockObj.Update(false) && !lockObj.Active && calls.Last()==WakeLock.EsContinuous,"release wake lock");
+            failWake=true;
+            Expect(lockObj.Update(true) && !lockObj.Active && lockObj.Failed,"record failed wake lock");
+            failWake=false;
+            Expect(lockObj.Update(true) && lockObj.Active && !lockObj.Failed,"recover from failed wake lock");
+        }
+        Expect(calls.Last()==WakeLock.EsContinuous,"dispose releases active wake lock");
         int seconds;
         Expect(MainView.Seconds(" 90 ",out seconds) && seconds==90 && MainView.Seconds("1",out seconds),"custom positive seconds");
         Expect(!MainView.Seconds("0",out seconds) && !MainView.Seconds("-1",out seconds) && !MainView.Seconds("2.5",out seconds) && !MainView.Seconds("abc",out seconds),"invalid intervals rejected");
@@ -446,6 +774,15 @@ internal static class Tests {
             db.Sample(q1,73);db.Log("test",true);Expect(db.Read(0).Single().Interval==73 && db.Count(0)==1,"sampling and logs");
         }
         Expect(PointData.FullTime(new List<PointData>{new PointData{T=1,Five=100},new PointData{T=31,Five=100},new PointData{T=510,Five=100}})==30,"exclude offline gaps");
+        var hoverSamples=new List<PointData>{new PointData{T=10},new PointData{T=40},new PointData{T=510}};
+        Expect(PointData.Nearest(hoverSamples,16,3)==hoverSamples[0] && PointData.Nearest(hoverSamples,510,3)==hoverSamples[2] &&
+            PointData.Nearest(hoverSamples,37,3)==hoverSamples[1] && PointData.Nearest(hoverSamples,300,3)==null &&
+            PointData.Nearest(hoverSamples,520,3)==null,"trend hover resolves real samples without bridging offline gaps");
+        Expect(RelayUnlock.CreateToken("wrongkey")==null && !RelayUnlock.IsUnlocked("") && !RelayUnlock.IsUnlocked("bad-token"),
+            "wrong relay password and invalid unlock token are rejected");
+        var payment=RelayUnlock.ReadPaymentImage();
+        Expect(payment.PixelWidth==1080 && payment.PixelHeight==1620 && RelayUnlock.PaymentInstructions.Contains("1579222504@qq.com"),
+            "relay payment panel has the bundled Alipay image and contact text");
         if(args.Length>0 && args[0]=="smoke") {
             Environment.SetEnvironmentVariable("CODEXPILOT_CLI",Assembly.GetExecutingAssembly().Location);
             new Application();
@@ -468,9 +805,27 @@ internal static class Tests {
                     var ui=new MainView(db);
                     Expect(ui.ActivationChecks(),"second process posts a restore request to the existing UI dispatcher");
                     Expect(ui.StopChecks(),"global pause, resume and per-task stop from the window controls");
-                    Expect(ui.ProjectChecks(),"one-click project collapse preserves selected target, search and pinned rows");
+                    Expect(ui.ProjectChecks(),"project and recent sections collapse independently while preserving selection and search");
+                    Expect(ui.NewChatEditorChecks(),"editor preserves existing folders, offers no project, and accepts file drops over the prompt and attachment area");
+                    Expect(ui.RelayUnlockEntryChecks(),"clicking relay requests an unlock and cancel keeps the original task type");
                     Expect(ui.DiagnosticChecks(),"main window shows live diagnostics and retains uncertain automatic Goal");
+                    Expect(ui.WatchTooltipChecks(),"watch tooltip explains quota continuation and preserves monitoring warnings");
+                    Expect(ui.TrendHoverChecks(),"today and seven-day charts show recorded time and both quotas, with no trend overlay in the timeline");
                     Expect(ui.TimedStopChecks(),"timed stop interrupts its task, waits for full quota, sends once and guards lost replies");
+                    Expect(ui.RelayChecks(),"same conversation across repeated quota resets and account changes");
+                    Expect(ui.PromptContinueChecks(),"auto-continue prompt promotes to resume on quota limit and finishes normally on completion");
+                }
+                using(var db=new Store(":memory:")) {
+                    var ui=new MainView(db);
+                    Expect(ui.SystemErrorContinueChecks(),"systemError keeps the prompt queued until quota is restored, then resumes once in the same thread");
+                }
+                using(var db=new Store(":memory:")) {
+                    var trace=new List<uint>();
+                    using(var wake=new WakeLock(flags=>{trace.Add(flags);return WakeLock.EsContinuous;})) {
+                        var ui=new MainView(db,null,wake);
+                        Expect(ui.WakeLockChecks(trace),"wake lock UI toggle, banner states, persistence and pause/resume lifecycle");
+                    }
+                    Expect(trace.Count>0 && trace.Last()==WakeLock.EsContinuous,"wake lock released on cleanup");
                 }
             } finally {SynchronizationContext.SetSynchronizationContext(previous);}
         }
@@ -478,6 +833,140 @@ internal static class Tests {
     }
 }
 internal partial class MainView {
+    public void AccountSwitchChecks(string auth) {
+        state.Paused=true;
+        try {
+            PollIfDue();
+            Tests.Expect(PumpUntil(()=>!checking && quota!=null && quota.Five==40 && next>Json.Now),
+                "monitor samples the current account with scheduling paused");
+            File.Delete(auth);
+            PollIfDue();
+            Tests.Expect(PumpUntil(()=>!checking && quota==null && problem.Contains("login required") && next>Json.Now),
+                "sign-out clears the previous quota ahead of the scheduled poll");
+            File.WriteAllText(auth,"account-a");
+            PollIfDue();
+            Tests.Expect(PumpUntil(()=>!checking && quota!=null && quota.Five==80 && next>Json.Now),
+                "sign-in refreshes the quota ahead of the scheduled poll");
+            var unchanged=connection.LoginStamp();
+            File.WriteAllText(auth,"account-b");
+            File.SetLastWriteTimeUtc(auth,unchanged.Item1);
+            Tests.Expect(Equals(unchanged,connection.LoginStamp()),"fixture preserves login file metadata");
+            Btn("Refresh").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Tests.Expect(PumpUntil(()=>!checking && quota!=null && quota.Five==40),
+                "manual refresh reloads the login even when file metadata is unchanged");
+            var keyring=Path.Combine(Path.GetDirectoryName(auth),"test-keyring.txt");
+            File.WriteAllText(keyring,"account-b");
+            File.Delete(auth);
+            PollIfDue();
+            Tests.Expect(PumpUntil(()=>!checking && quota!=null && quota.Five==40 && next>Json.Now),
+                "monitor can read a login stored outside auth.json");
+            File.WriteAllText(keyring,"account-a");
+            next=Json.Now;
+            PollIfDue();
+            Tests.Expect(PumpUntil(()=>!checking && quota!=null && quota.Five==80),
+                "scheduled poll reloads a login stored outside auth.json");
+        } finally {connection.Close();}
+    }
+    public bool RelayChecks() {
+        bool previousAccess=state.RelayUnlocked;
+        string fixture=Path.Combine(Path.GetTempPath(),"codexpilot-relay-test-"+Guid.NewGuid().ToString("N"));
+        var plan=new RelayPlan{FirstHome=Path.Combine(fixture,"pilot-relay-one"),
+            SecondHome=Path.Combine(fixture,"pilot-relay-two")};
+        string same=Path.Combine(fixture,"pilot-relay-same");
+        var folders=new[]{plan.FirstHome,plan.SecondHome,same};
+        foreach(string folder in folders) Directory.CreateDirectory(folder);
+        var path=Path.Combine(fixture,"rollout-test.jsonl");
+        File.WriteAllText(path,"");
+        if(!RelayPlan.HasRollout(path) || !RelayPlan.HasRollout(@"\\?\"+path) ||
+            RelayPlan.HasRollout(@"\\?\"+path+".missing") || RelayPlan.HasRollout(@"\\?\"+fixture) ||
+            !RelayPlan.SamePath(@"\\?\UNC\host\share\file",@"\\host\share\file") ||
+            !RelayPlan.SamePath(@"\\?\"+path,path)) throw new Exception("extended rollout path handling");
+        Console.WriteLine("PASS extended paths, missing files and directory rejection");
+        Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PATH",path);
+        try {
+            var panel=new System.Windows.Controls.StackPanel{Background=Brushes.White};
+            var choices=new RelayAccounts(win,panel,plan);
+            choices.Start(fixture);
+            var configured=new RelayPlan();
+            if(!PumpUntil(()=>choices.Apply(configured)=="") || !configured.Bound || configured.FirstHome!=plan.FirstHome || configured.SecondHome!=plan.SecondHome) return false;
+            var a=Private<System.Windows.Controls.ComboBox>(choices,"first");
+            var b=Private<System.Windows.Controls.ComboBox>(choices,"second");
+            var current=b.SelectedItem;
+            b.SelectedItem=a.SelectedItem;
+            if(choices.Apply(new RelayPlan())=="") return false;
+            b.SelectedItem=current;
+            panel.Measure(new Size(510,250));panel.Arrange(new Rect(0,0,510,250));panel.UpdateLayout();
+            if(a.ActualWidth<250 || b.ActualWidth<250 || panel.DesiredSize.Height>220) return false;
+            var preview=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_ACCOUNT_PREVIEW");
+            if(!String.IsNullOrEmpty(preview)) {
+                var img=new RenderTargetBitmap(510,220,96,96,PixelFormats.Pbgra32);
+                img.Render(panel);var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(img));
+                using(var output=File.Open(preview,FileMode.CreateNew,FileAccess.Write)) png.Save(output);
+            }
+            choices.Close();
+            var changed=new RelayPlan{FirstHome=same,SecondHome=plan.SecondHome,
+                FirstKey=configured.SecondKey,SecondKey=configured.FirstKey};
+            var mismatch=Worker.Run(new Job{Kind="relay",Thread="relay-original",Relay=changed},q=>{throw new Exception("wrong identity");},id=>{},relayUnlocked:true);
+            if(!mismatch.Message.Contains("身份已变化")) return false;
+            Console.WriteLine("PASS account choices, duplicate rejection, layout and identity change guard");
+            plan=configured;
+            var job=new Job{Kind="relay",Name="接力测试",Thread="relay-original",Text="测试接力",Relay=plan};
+            state.Jobs.Add(job);
+            long previous=db.Count(0);
+            state.RelayUnlocked=false;PollRelay();
+            var blocked=Worker.Run(job,q=>{throw new Exception("locked relay claimed a task");},id=>{throw new Exception("locked relay sent a turn");});
+            if(job.Running || job.Started || job.WatchTurn!="" || db.Count(0)!=previous || !blocked.Wait || blocked.Message!=RelayUnlock.Required)
+                throw new Exception("locked relay must block dispatch");
+            Console.WriteLine("PASS locked existing relay waits without claiming or dispatching");
+            state.RelayUnlocked=true;
+            PollRelay();
+            if(!PumpUntil(()=>!job.Running) || !job.Enabled || job.WatchTurn!="source" ||
+                plan.Account!=1 || db.Count(0)!=previous || job.RetryAt<=Json.Now) throw new Exception("initial wait "+job.Status);
+            Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_ONE_READY","1");
+            foreach(string suffix in new[]{"","active","external","done","stop","error","missing","locked","wrong","copy","race","uncertain"}) {
+                var probe=new Job{Kind="relay",Thread=suffix==""?"":"relay-"+suffix,Relay=plan,Text="测试接力"};
+                bool attempted=false;
+                var answer=Worker.Run(probe,q=>{attempted=true;return true;},id=>{},relayUnlocked:true);
+                if(attempted!=(suffix=="uncertain") || answer.Wait!=(suffix=="active" || suffix=="external" || suffix=="locked") ||
+                   answer.ReviewRequired!=(suffix=="uncertain" || suffix=="wrong" || suffix=="copy"))
+                    throw new Exception("relay "+suffix+" "+answer.Message);
+            }
+            Console.WriteLine("PASS no new conversation, no replay on manual stop, unrelated failure, stale turn, wrong ID/path or lost response");
+
+            string turn="source";
+            for(int cycle=0;cycle<5;cycle++) {
+                bool first=cycle%2==0 && cycle!=4;
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_ONE_READY",first?"1":null);
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_TWO_READY",first?null:"1");
+                if(cycle==4) Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_DONE","1");
+                job.RetryAt=0;PollRelay();
+                if(!PumpUntil(()=>!job.Running) || job.Evidence==null || job.Evidence.Thread!=job.Thread ||
+                    job.Evidence.Turn!=turn+"-next" || db.Count(0)!=previous+cycle+1 ||
+                    state.Continued[job.Thread]!=turn || job.Relay.Account!=(cycle==4?2:first?2:1)) throw new Exception("cycle "+cycle+" "+job.Status);
+                turn=job.Evidence.Turn;
+                if(cycle==4) return !job.Enabled && job.Status=="已完成" && job.Evidence.Status=="completed";
+                if(!job.Enabled || job.WatchTurn!=turn || job.Relay.Account!=(first?2:1)) return false;
+                var saved=db.Load().Jobs.Single(j=>j.Id==job.Id);
+                if(saved.Relay.Account!=job.Relay.Account || saved.WatchTurn!=turn) return false;
+                state.Jobs[state.Jobs.IndexOf(job)]=saved;job=saved;
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_TURN",turn);
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_ONE_READY",null);
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_TWO_READY",null);
+                PollRelay();
+                if(!PumpUntil(()=>!job.Running) || !job.Enabled || db.Count(0)!=previous+cycle+1 ||
+                    job.RetryAt<=Json.Now) throw new Exception("reset wait "+cycle+" "+job.Status);
+                if(job.Relay.FirstWait!=0 || job.Relay.SecondWait!=0) return false;
+            }
+            return false;
+        } finally {
+            state.RelayUnlocked=previousAccess;
+            foreach(var key in new[]{"ONE_READY","TWO_READY","TURN","PATH","DONE"})
+                Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_"+key,null);
+            File.Delete(path);
+            foreach(string folder in folders) Directory.Delete(folder);
+            Directory.Delete(fixture);
+        }
+    }
     public bool ActivationChecks() {
         var dispatcher=win.Dispatcher;
         bool restored=false;
@@ -543,11 +1032,14 @@ internal partial class MainView {
         entries.AddRange(new[]{
             new Conversation{Id="a",Group="project",Title="目标对话",Detail="最近问答",GroupLabel="项目名称",Preview=""},
             new Conversation{Id="p",Group="@pins",Title="置顶",GroupOrder=-1,Preview=""},
-            new Conversation{Id="r",Group="@other",Title="最近",GroupOrder=1,Preview=""}
+            new Conversation{Id="r",Group="@other",Title="近期对话",Detail="最近问答",GroupOrder=1,Preview=""}
         });
         render.Invoke(picker,null);
-        Func<System.Windows.Controls.Button> projectButton=()=>rows.Items.Cast<System.Windows.Controls.ListBoxItem>()
-            .Select(row=>row.Content as System.Windows.Controls.Button).First(button=>button!=null && button.Content is System.Windows.Controls.StackPanel);
+        Func<string,System.Windows.Controls.Button> section=group=>rows.Items.Cast<System.Windows.Controls.ListBoxItem>()
+            .Select(row=>row.Content as System.Windows.Controls.Button).First(button=>button!=null &&
+                System.Windows.Automation.AutomationProperties.GetName(button).Contains(group));
+        Func<System.Windows.Controls.Button> projectButton=()=>section("所有项目");
+        Func<System.Windows.Controls.Button> recentButton=()=>section("最近对话");
         Func<string,bool> has=id=>rows.Items.Cast<System.Windows.Controls.ListBoxItem>().Any(row=>row.Tag is Conversation && ((Conversation)row.Tag).Id==id);
         rows.SelectedItem=rows.Items.Cast<System.Windows.Controls.ListBoxItem>().First(row=>ReferenceEquals(row.Tag,entries[0]));
         projectButton().RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
@@ -557,8 +1049,17 @@ internal partial class MainView {
         search.Text="";
         if(has("a") || picker.Target!="a") return false;
         projectButton().RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        if(!has("a") || picker.Target!="a") return false;
+        rows.SelectedItem=rows.Items.Cast<System.Windows.Controls.ListBoxItem>().First(row=>ReferenceEquals(row.Tag,entries[2]));
+        recentButton().RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        if(has("r") || !has("p") || !has("a") || picker.Target!="r") return false;
+        search.Text="近期";
+        if(!has("r") || recentButton().IsEnabled) return false;
+        search.Text="";
+        if(has("r") || picker.Target!="r") return false;
+        recentButton().RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         picker.Close();
-        return has("a") && picker.Target=="a";
+        return has("r") && picker.Target=="r";
     }
     static bool PumpUntil(Func<bool> condition) {
         var frame=new System.Windows.Threading.DispatcherFrame();
@@ -591,6 +1092,158 @@ internal partial class MainView {
         button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         return PumpUntil(()=>!last.Running && !last.Enabled && last.Status=="已停止") &&
             db.Load().Jobs.Where(j=>tasks.Any(task=>task.Id==j.Id)).All(j=>!j.Enabled && !j.Started);
+    }
+    public bool WakeLockChecks(List<uint> trace) {
+        var box=Element<System.Windows.Controls.CheckBox>("KeepAwake");
+        var lead=(System.Windows.Documents.Run)win.FindName("NoticeLead");
+        if(box.IsChecked!=true || wakeLock.Active || !lead.Text.Contains("待命") || trace.Count!=0) return false;
+        var job=new Job{Kind="resume",Name="防休眠测试",Thread="wake-thread",Text="go",Enabled=true};
+        state.Jobs.Add(job);Change();
+        if(!wakeLock.Active || !lead.Text.Contains("已生效") || trace.Last()!=(WakeLock.EsContinuous|WakeLock.EsSystemRequired)) return false;
+        TogglePause();
+        if(wakeLock.Active || !lead.Text.Contains("待命") || trace.Last()!=WakeLock.EsContinuous) return false;
+        TogglePause();
+        if(!wakeLock.Active || !lead.Text.Contains("已生效")) return false;
+        box.IsChecked=false;box.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.CheckBox.ClickEvent));
+        if(state.KeepAwake || db.Load().KeepAwake || wakeLock.Active || !lead.Text.Contains("请勿关机") || trace.Last()!=WakeLock.EsContinuous) return false;
+        box.IsChecked=true;box.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.CheckBox.ClickEvent));
+        if(!state.KeepAwake || !db.Load().KeepAwake || !wakeLock.Active || !lead.Text.Contains("已生效")) return false;
+        job.Enabled=false;Change();
+        return !wakeLock.Active && lead.Text.Contains("待命") && trace.Last()==WakeLock.EsContinuous;
+    }
+    public bool PromptContinueChecks() {
+        var promote=new Job{Kind="prompt",ContinueOnLimit=true,Name="发送后转续跑",Thread="normal-again",Text="测试\n内容"};
+        var finish=new Job{Kind="prompt",ContinueOnLimit=true,Name="发送直接完成",Thread="prompt-done",Text="测试\n内容"};
+        state.Jobs.Add(promote);state.Jobs.Add(finish);
+        promote.Running=true;Execute(promote);
+        if(!PumpUntil(()=>!promote.Running)) return false;
+        var saved=db.Load().Jobs.Single(j=>j.Id==promote.Id);
+        if(saved.Kind!="resume" || saved.ContinueOnLimit || !saved.Enabled || saved.WatchTurn!="turn-1" ||
+            saved.Text!=Continuation.DefaultText || saved.WaitUntil<=Json.Now || saved.Status!="再次中断，等待额度") return false;
+        finish.Running=true;Execute(finish);
+        if(!PumpUntil(()=>!finish.Running)) return false;
+        var done=db.Load().Jobs.Single(j=>j.Id==finish.Id);
+        if(done.Kind!="prompt" || done.Enabled || done.Status!="已完成") return false;
+        string ncDir=Path.Combine(Path.GetTempPath(),"codexpilot-nc-exec-"+Guid.NewGuid().ToString("N"),"newchat-again");
+        Directory.CreateDirectory(ncDir);
+        try {
+            var nc=new Job{Kind="newchat",ContinueOnLimit=true,Name="新建后转续跑",Cwd=ncDir,Text="测试\n内容"};
+            state.Jobs.Add(nc);
+            nc.Running=true;Execute(nc);
+            if(!PumpUntil(()=>!nc.Running)) return false;
+            var promoted=db.Load().Jobs.Single(j=>j.Id==nc.Id);
+            return promoted.Kind=="resume" && promoted.Thread=="newchat-again" && !promoted.ContinueOnLimit &&
+                promoted.Enabled && promoted.WatchTurn=="turn-1" && promoted.Text==Continuation.DefaultText;
+        } finally {Directory.Delete(Path.GetDirectoryName(ncDir),true);}
+    }
+    public bool SystemErrorContinueChecks() {
+        var job=new Job{Kind="prompt",ContinueOnLimit=true,Name="额度恢复测试",Thread="normal-system-limit",Text="测试\n内容"};
+        state.Jobs.Clear();state.Jobs.Add(job);
+        job.Running=true;Execute(job);
+        if(!PumpUntil(()=>!job.Running)) return false;
+        var saved=db.Load().Jobs.Single();
+        if(saved.Kind!="resume" || !saved.Enabled || saved.WatchTurn!="turn-1" || saved.WaitUntil<=Json.Now ||
+            saved.Evidence.Status!="failed" || db.Count(0)!=1) return false;
+        const string restored="CODEXPILOT_TEST_SYSTEM_QUOTA_RESTORED",exhausted="CODEXPILOT_TEST_EXHAUSTED";
+        try {
+            Environment.SetEnvironmentVariable(restored,"1");
+            Environment.SetEnvironmentVariable(exhausted,"1");
+            Poll(true);
+            if(!PumpUntil(()=>!checking) || job.Running || !job.Enabled || job.Status!="已中断，等待额度" || db.Count(0)!=1) return false;
+            Environment.SetEnvironmentVariable(exhausted,null);
+            Poll(true);
+            return PumpUntil(()=>!checking && !job.Running) && !job.Enabled && job.Status=="已完成" &&
+                job.Thread=="normal-system-limit" && job.Evidence.Turn=="turn-2" && state.WasSent(job) && db.Count(0)==2;
+        } finally {
+            Environment.SetEnvironmentVariable(restored,null);
+            Environment.SetEnvironmentVariable(exhausted,null);
+            connection.Close();
+        }
+    }
+    public bool NewChatEditorChecks() {
+        string first=Path.GetTempFileName(),second=Path.GetTempFileName();
+        var original=new Job{Kind="newchat",Cwd=Path.GetDirectoryName(first)};
+        Editor editor=null;
+        try {
+            new System.Windows.Interop.WindowInteropHelper(win).EnsureHandle();
+            editor=new Editor(win,original,true,connection);
+            var projects=Private<System.Windows.Controls.ComboBox>(editor,"projectBox");
+            if(!RelayPlan.SamePath(Private<string>(editor,"currentCwd"),original.Cwd) || projects.SelectedIndex<=0) return false;
+            projects.SelectedIndex=0;
+            if(Private<string>(editor,"currentCwd")!="" || projects.SelectedItem.ToString()!="不使用项目") return false;
+            var prompt=Private<System.Windows.Controls.TextBox>(editor,"text");
+            var attachments=Private<System.Windows.Controls.Border>(editor,"attachBox");
+            var constructor=typeof(DragEventArgs).GetConstructors(BindingFlags.Instance|BindingFlags.NonPublic).Single();
+            foreach(var target in new System.Windows.UIElement[]{prompt,attachments}) {
+                var data=new DataObject(DataFormats.FileDrop,target==prompt?new[]{first}:new[]{first,second});
+                var args=(DragEventArgs)constructor.Invoke(new object[]{data,(DragDropKeyStates)0,DragDropEffects.Copy,target,new Point()});
+                args.RoutedEvent=DragDrop.PreviewDragOverEvent;target.RaiseEvent(args);
+                if(!args.Handled || args.Effects!=DragDropEffects.Copy) return false;
+                args=(DragEventArgs)constructor.Invoke(new object[]{data,(DragDropKeyStates)0,DragDropEffects.Copy,target,new Point()});
+                args.RoutedEvent=DragDrop.PreviewDropEvent;target.RaiseEvent(args);
+                if(!args.Handled) return false;
+            }
+            return Private<List<string>>(editor,"attachedFiles").SequenceEqual(new[]{first,second});
+        } finally {
+            if(editor!=null) Private<Window>(editor,"win").Close();
+            File.Delete(first);File.Delete(second);
+        }
+    }
+    public bool WatchTooltipChecks() {
+        bool enabled=state.Monitor.Enabled;
+        string warning=scanWarning;
+        try {
+            state.Monitor.Enabled=false;scanWarning="部分对话暂时无法读取";Table();
+            var disabled=Btn("Watch").ToolTip as string;
+            state.Monitor.Enabled=true;Table();
+            var watching=Btn("Watch").ToolTip as string;
+            return disabled!=null && disabled.Contains("额度恢复再续跑") && disabled.Contains("手动任务") &&
+                watching!=null && watching.StartsWith(disabled) && watching.Contains(scanWarning);
+        } finally {state.Monitor.Enabled=enabled;scanWarning=warning;Table();}
+    }
+    public bool RelayAccessChecks() {
+        if(!state.RelayUnlocked) return false;
+        var saved=db.Load();
+        if(saved.RelayUnlocked || !RelayUnlock.IsUnlocked(saved.RelayUnlockToken)) return false;
+        var damaged=Convert.FromBase64String(saved.RelayUnlockToken);
+        damaged[damaged.Length-1]^=1;
+        saved.RelayUnlockToken=Convert.ToBase64String(damaged);db.Save(saved);
+        return !new MainView(db).state.RelayUnlocked;
+    }
+    public bool RelayUnlockEntryChecks() {
+        new System.Windows.Interop.WindowInteropHelper(win).EnsureHandle();
+        int requests=0;
+        var editor=new Editor(win,new Job{Kind="newchat"},true,connection,owner=>{requests++;return false;});
+        try {
+            var type=Private<System.Windows.Controls.ComboBox>(editor,"kind");
+            int original=type.SelectedIndex;
+            var button=Private<Dictionary<string,System.Windows.Controls.Button>>(editor,"pills")["relay"];
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            return requests==1 && type.SelectedIndex==original;
+        } finally {Private<Window>(editor,"win").Close();}
+    }
+    public bool TrendHoverChecks() {
+        var graph=Element<System.Windows.Controls.Canvas>("Graph");
+        graph.Measure(new Size(800,180));graph.Arrange(new Rect(0,0,800,180));
+        long t=new DateTimeOffset(DateTime.Today.AddHours(12)).ToUnixTimeSeconds();
+        string expected=Json.Local(t).ToString("yyyy-MM-dd HH:mm:ss")+"\n5 小时剩余  42%\n周剩余  73%";
+        var previous=data;
+        try {
+            data=new List<PointData>{new PointData{T=t,Five=42,Week=73}};
+            var plot=TrendPlot(graph);
+            foreach(bool weeklyRange in new[]{false,true}) {
+                seven=weeklyRange;Chart(false);
+                double x=plot.Left+plot.Width*(t-trendFrom)/(trendTo-trendFrom);
+                ShowTrendDetails(graph,new Point(x,plot.Top+10));
+                if(trendCallout.Visibility!=Visibility.Visible || Math.Abs(trendCursor.X1-x)>.01 ||
+                    ((System.Windows.Controls.TextBlock)trendCallout.Child).Text!=expected || !graph.Children.Contains(trendCallout)) return false;
+                ShowTrendDetails(graph,new Point(plot.Left,plot.Top+10));
+                if(trendCallout.Visibility!=Visibility.Collapsed) return false;
+            }
+            timeline=true;Chart(false);
+            ShowTrendDetails(graph,new Point(plot.Left+10,plot.Top+10));
+            return !graph.Children.Contains(trendCallout) && trendCallout.Visibility==Visibility.Collapsed;
+        } finally {data=previous;timeline=false;seven=false;Chart(false);}
     }
     static IEnumerable<T> Visuals<T>(DependencyObject root) where T:DependencyObject {
         if(root is T) yield return (T)root;
@@ -701,8 +1354,11 @@ internal partial class MainView {
             if(timeout.Elapsed.TotalSeconds<35 && tasks.Any(j=>j.Enabled)) return;
             pulse.Stop();
             passed=pickerPassed && tasks.All(j=>j.Status=="已完成") && db.Count(0)==3 && !state.Jobs[0].Enabled;
+            passed=passed && !wakeLock.Active && keepAwakeItem!=null && keepAwakeItem.Checked;
             TogglePause();win.Close();passed=passed && !win.IsVisible && state.Paused;
             Restore();TogglePause();passed=passed && win.IsVisible && !state.Paused;
+            ToggleKeepAwake(false);passed=passed && !state.KeepAwake && !keepAwakeItem.Checked;
+            ToggleKeepAwake(true);passed=passed && state.KeepAwake && keepAwakeItem.Checked;
             closing=true;Application.Current.Shutdown();
         };
         pulse.Start();Start();

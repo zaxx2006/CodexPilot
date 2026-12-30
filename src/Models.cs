@@ -56,8 +56,8 @@ internal sealed class ModelChoice {
         left.Children.Add(top);
         right.Children.Add(new TextBlock{Text="推理强度",FontSize=13,Foreground=MainView.Brush("#52667B")});
         foreach(var input in new[]{Models,Efforts}) {
-            input.Margin=new Thickness(0,5,0,0);input.Padding=new Thickness(5,5,4,5);
-            input.MinHeight=31;input.MaxDropDownHeight=255;input.BorderBrush=MainView.Brush("#B6C3D0");
+            input.Margin=new Thickness(0,5,0,0);input.Padding=new Thickness(8,5,8,5);
+            input.MinHeight=32;input.MaxDropDownHeight=255;
         }
         left.Children.Add(Models);right.Children.Add(Efforts);
         Models.SelectionChanged+=(s,e)=>{if(!updating) {label.Text="模型";FillEfforts(null);label.ToolTip=Model;}};

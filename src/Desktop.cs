@@ -85,4 +85,39 @@ internal sealed class Pulse:IDisposable {
         if(output!=null) output.Dispose();if(map!=null) map.Dispose();output=null;map=null;
     }
 }
+// Hold ES_SYSTEM_REQUIRED only while unattended work is active or armed.
+// Never alter power plans and never block display turn-off.
+internal sealed class WakeLock:IDisposable {
+    internal const uint EsContinuous=0x80000000u;
+    internal const uint EsSystemRequired=0x00000001u;
+    [DllImport("kernel32.dll")]
+    static extern uint SetThreadExecutionState(uint flags);
+    readonly Func<uint,uint> apply;
+    bool held,failed,disposed;
+    public bool Active {get {return held && !disposed;}}
+    public bool Failed {get {return failed && !disposed;}}
+    public WakeLock(Func<uint,uint> apply=null) {this.apply=apply??SetThreadExecutionState;}
+    public bool Update(bool needed) {
+        if(disposed) return false;
+        if(needed==held && (!needed || !failed)) return false;
+        uint previous=apply(needed?(EsContinuous|EsSystemRequired):EsContinuous);
+        if(needed) {
+            held=previous!=0;
+            failed=!held;
+        } else {
+            held=false;
+            failed=false;
+        }
+        return true;
+    }
+    public void Dispose() {
+        if(disposed) return;
+        disposed=true;
+        if(held) {
+            try {apply(EsContinuous);} catch {}
+            held=false;
+        }
+        failed=false;
+    }
+}
 }

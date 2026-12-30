@@ -12,6 +12,7 @@ namespace CodexPilot {
 internal sealed class Library {
     public sealed class Snapshot {
         public List<Conversation> Rows=new List<Conversation>();
+        public bool AllLocalAccounts;
         public long At;
         public string Next="";
         public bool Expired() {return Json.Now-At>=300;}
@@ -43,7 +44,7 @@ internal sealed class Library {
             if(!File.Exists(file) || new FileInfo(file).Length>16777216) return;
             var bytes=ProtectedData.Unprotect(File.ReadAllBytes(file),Encoding.UTF8.GetBytes(account),DataProtectionScope.CurrentUser);
             var stored=Json.Codec().Deserialize<Snapshot>(Encoding.UTF8.GetString(bytes));
-            if(stored!=null && stored.Rows!=null && stored.At<=Json.Now && Json.Now-stored.At<86400) snapshot=stored;
+            if(stored!=null && stored.AllLocalAccounts && stored.Rows!=null && stored.At<=Json.Now && Json.Now-stored.At<86400) snapshot=stored;
         } catch {snapshot=null;}
     }
     void Store() {
@@ -85,7 +86,7 @@ internal sealed class Library {
             } catch(RpcError) {}
         }
         var byId=old==null?new Dictionary<string,Conversation>():old.Rows.ToDictionary(c=>c.Id);
-        var next=new Snapshot{Next=page.Next==token?"":page.Next,At=append?old.At:Json.Now};
+        var next=new Snapshot{AllLocalAccounts=true,Next=page.Next==token?"":page.Next,At=append?old.At:Json.Now};
         if(append) next.Rows.AddRange(old.Rows);
         var seen=new HashSet<string>(next.Rows.Select(c=>c.Id));
         foreach(var row in page.Rows) {

@@ -36,6 +36,7 @@ internal partial class MainView {
     void SetInterval(int seconds) {
         if(seconds<1 || seconds==state.PollSeconds) return;
         state.PollSeconds=seconds;
+        foreach(var j in state.Jobs) if(j.Kind=="relay" && !j.Running && j.RetryAt>0) j.RetryAt=Math.Min(j.RetryAt,Json.Now+seconds);
         db.Save(state);
         db.Log("自动检测间隔已调整为 "+seconds+" 秒");
         if(!checking && next>0) next=NextCheck(Json.Now,seconds,last);
@@ -47,9 +48,9 @@ internal partial class MainView {
     void CustomInterval() {
         if(closing) return;
         var panel=new StackPanel{Margin=new Thickness(22,16,22,18)};
-        var dialog=new Window{Title="自定义检测间隔",Owner=win,Content=panel,Width=333,
-            FontSize=14,FontFamily=win.FontFamily,Foreground=win.Foreground,SizeToContent=SizeToContent.Height,
-            ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var dialog=new Window{Title="自定义检测间隔",Owner=win,Content=panel,Width=340,
+            SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        MainView.ApplyTheme(dialog,win);dialog.Background=System.Windows.Media.Brushes.White;
         panel.Children.Add(new TextBlock{Text="每隔多少秒检测一次额度？"});
         var input=new TextBox{Text=state.PollSeconds.ToString(),Padding=new Thickness(6,5,6,5),Margin=new Thickness(0,10,0,5)};
         panel.Children.Add(input);
