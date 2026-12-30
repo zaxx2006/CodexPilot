@@ -614,6 +614,18 @@ internal static class Tests {
     }
     [STAThread] public static int Main(string[] args) {
         if(args.Length>0 && args[0]=="app-server") {Fake();return 0;}
+        if(args.Length>0 && args[0]=="release-probe") {
+            try {
+                var release=ReleaseUpdate.CheckAsync(new Version(0,0,0)).GetAwaiter().GetResult();
+                Expect(release!=null,"read public GitHub release metadata through the application client");
+                Console.WriteLine(release.Tag+" "+release.Url);
+                return 0;
+            } catch(Exception error) {
+                for(var cause=error;cause!=null;cause=cause.InnerException)
+                    Console.Error.WriteLine(cause.GetType().Name+" "+cause.Message);
+                return 1;
+            }
+        }
         if(args.Length>0 && args[0]=="relay-unlock") {
             var password=Environment.GetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PASSWORD");
             Environment.SetEnvironmentVariable("CODEXPILOT_TEST_RELAY_PASSWORD",null);
@@ -783,6 +795,17 @@ internal static class Tests {
         var payment=RelayUnlock.ReadPaymentImage();
         Expect(payment.PixelWidth==1080 && payment.PixelHeight==1620 && RelayUnlock.PaymentInstructions.Contains("1579222504@qq.com"),
             "relay payment panel has the bundled Alipay image and contact text");
+        var installed=new Version(1,9,4,0);
+        const string stableRelease="{\"tag_name\":\"v1.10.0\",\"draft\":false,\"prerelease\":false}";
+        var newer=ReleaseUpdate.FromRelease(stableRelease,installed);
+        Expect(newer!=null && newer.Url=="https://github.com/zaxx2006/CodexPilot/releases/tag/v1.10.0",
+            "GitHub release versions are compared numerically and linked to the official repository");
+        Expect(ReleaseUpdate.FromRelease(stableRelease,new Version(1,10,0,0))==null &&
+            ReleaseUpdate.FromRelease(stableRelease,new Version(1,10,1,0))==null &&
+            ReleaseUpdate.FromRelease(stableRelease.Replace("1.10.0","1.10.0-beta"),installed)==null &&
+            ReleaseUpdate.FromRelease(stableRelease.Replace("\"draft\":false","\"draft\":true"),installed)==null &&
+            ReleaseUpdate.FromRelease(stableRelease.Replace("\"prerelease\":false","\"prerelease\":true"),installed)==null,
+            "equal, older, draft, and prerelease builds do not trigger notifications");
         if(args.Length>0 && args[0]=="smoke") {
             Environment.SetEnvironmentVariable("CODEXPILOT_CLI",Assembly.GetExecutingAssembly().Location);
             new Application();
@@ -811,6 +834,7 @@ internal static class Tests {
                     Expect(ui.DiagnosticChecks(),"main window shows live diagnostics and retains uncertain automatic Goal");
                     Expect(ui.WatchTooltipChecks(),"watch tooltip explains quota continuation and preserves monitoring warnings");
                     Expect(ui.TrendHoverChecks(),"today and seven-day charts show recorded time and both quotas, with no trend overlay in the timeline");
+                    Expect(ui.ReleaseUpdateChecks(newer),"a newer release exposes the update button and clearing it hides the button");
                     Expect(ui.TimedStopChecks(),"timed stop interrupts its task, waits for full quota, sends once and guards lost replies");
                     Expect(ui.RelayChecks(),"same conversation across repeated quota resets and account changes");
                     Expect(ui.PromptContinueChecks(),"auto-continue prompt promotes to resume on quota limit and finishes normally on completion");
@@ -1200,6 +1224,14 @@ internal partial class MainView {
             return disabled!=null && disabled.Contains("额度恢复再续跑") && disabled.Contains("手动任务") &&
                 watching!=null && watching.StartsWith(disabled) && watching.Contains(scanWarning);
         } finally {state.Monitor.Enabled=enabled;scanWarning=warning;Table();}
+    }
+    public bool ReleaseUpdateChecks(ReleaseUpdate update) {
+        var notice=Btn("ReleaseUpdate");
+        if(notice.Visibility!=Visibility.Collapsed) return false;
+        ShowAvailableUpdate(update);
+        if(notice.Visibility!=Visibility.Visible || (string)notice.Content!="可更新至 "+update.Tag || availableUpdate!=update) return false;
+        ShowAvailableUpdate(null);
+        return notice.Visibility==Visibility.Collapsed && availableUpdate==null;
     }
     public bool RelayAccessChecks() {
         if(!state.RelayUnlocked) return false;

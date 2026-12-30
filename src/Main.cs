@@ -14,7 +14,7 @@ using System.Collections.Generic;
 using Forms=System.Windows.Forms;
 
 [assembly: AssemblyTitle("CodexPilot")]
-[assembly: AssemblyVersion("1.4.16.0")]
+[assembly: AssemblyVersion("1.4.17.0")]
 namespace CodexPilot {
 internal partial class MainView {
     readonly Store db;
@@ -68,6 +68,7 @@ internal partial class MainView {
         Btn("Pause").Click+=(s,e)=>TogglePause();
         Btn("Add").Click+=(s,e)=>Edit(null);
         Btn("Watch").Click+=(s,e)=>MonitorDialog();
+        Btn("ReleaseUpdate").Click+=(s,e)=>OpenUpdateRelease();
         Btn("Refresh").Click+=(s,e)=>{
             foreach(var job in state.Jobs.Where(j=>j.Kind=="relay" && !j.Running)) job.RetryAt=0;
             PollRelay();Schedule();Poll(refreshLogin:true);
@@ -97,9 +98,10 @@ internal partial class MainView {
         menu.Items.Add("退出",null,(s,e)=>Exit());
         tray=new Forms.NotifyIcon {Icon=icon,Text="CodexPilot",ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left) Restore();};
+        tray.BalloonTipClicked+=(s,e)=>OpenUpdateRelease();
         win.Closing+=(s,e)=>{ if(!closing) {e.Cancel=true;win.Hide();} };
-        timer.Tick+=(s,e)=>{ ApplyStopDeadlines();PollRelay();PollIfDue();Header(); if(timeline && timelineMinute!=Json.Now/60) Chart(true); };
-        win.Loaded+=(s,e)=>{Header();timer.Start(); Poll();};
+        timer.Tick+=(s,e)=>{ ApplyStopDeadlines();PollRelay();PollIfDue();Header();CheckForUpdate(); if(timeline && timelineMinute!=Json.Now/60) Chart(true); };
+        win.Loaded+=(s,e)=>{Header();timer.Start();Poll();CheckForUpdate();};
         var listener=activation==null?null:Desktop.ListenForActivation(activation,win.Dispatcher,()=>{
             if(!closing) Restore();
         });

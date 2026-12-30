@@ -100,6 +100,7 @@ public class State {
     public string RelayUnlockToken="";
     internal bool RelayUnlocked;
     public string LastDay="";
+    public string LastUpdateNotified="";
     public long LastHello, LastWindow, FullSince;
     [ScriptIgnore] public bool HasPendingStopRule {
         get { return Jobs.Any(j=>j.StopRule!=null && j.StopRule.Phase!=StopPhase.Sent); }

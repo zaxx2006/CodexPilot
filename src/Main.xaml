@@ -373,6 +373,7 @@
      </Border>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+     <Button Name="ReleaseUpdate" Style="{StaticResource Secondary}" Visibility="Collapsed" Margin="0,0,8,0" Padding="12,5" ToolTip="在浏览器中打开 GitHub 发布页"/>
      <Button Name="Pause" Style="{StaticResource Secondary}" Content="暂停调度" Padding="12,5"/>
     </StackPanel>
    </DockPanel>
